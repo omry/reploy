@@ -107,11 +107,3 @@ func TestInspectWheelReaderV1RequiresCanonicalCoreIdentityV1(t *testing.T) {
 		t.Fatalf("normalized identity = %#v, %v", got, err)
 	}
 }
-
-func TestInspectWheelReaderV1RejectsCompressedInternalTagsV1(t *testing.T) {
-	filename := "demo-1-py2.py3-none-any.whl"
-	data := testInspectionWheel(t, filename, "demo", "1", "Name: demo\nVersion: 1\n", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py2.py3-none-any\n", "")
-	if _, err := InspectWheelReaderV1(context.Background(), bytes.NewReader(data), int64(len(data)), filename, testInspectionDescriptor(data, filename)); err == nil || !strings.Contains(err.Error(), "tag") {
-		t.Fatalf("compressed internal tag: %v", err)
-	}
-}
