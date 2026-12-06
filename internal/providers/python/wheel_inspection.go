@@ -280,6 +280,7 @@ func inspectWheelReader(ctx context.Context, reader io.ReaderAt, size int64, fil
 	}
 	seen = map[string]bool{}
 	tags := map[string]bool{}
+	var tagBytes int64
 	err = readBoundedWheelMember(ctx, selected["WHEEL"], &consumed, func(r io.Reader) error {
 		return readMetadataFields(r, "WHEEL metadata", func(name string) bool { return name == "wheel-version" || name == "root-is-purelib" || name == "tag" }, func(name, value string) error {
 			if name != "tag" && seen[name] {
@@ -298,13 +299,23 @@ func inspectWheelReader(ctx context.Context, reader io.ReaderAt, size int64, fil
 				result.RootIsPurelib = value == "true"
 			case "tag":
 				value = normalizeWheelTagCase(value)
-				if err := portabletool.ValidateWheelTagV1(value); err != nil {
+				expanded, err := portabletool.ExpandWheelTagV1(value)
+				if err != nil {
 					return err
 				}
-				if tags[value] {
-					return fmt.Errorf("duplicate WHEEL Tag %q", value)
+				if len(tags)+len(expanded) > portabletool.RecordArrayMaxEntriesV1 {
+					return fmt.Errorf("WHEEL contains more than %d compatibility tags", portabletool.RecordArrayMaxEntriesV1)
 				}
-				tags[value] = true
+				for _, tag := range expanded {
+					if tags[tag] {
+						return fmt.Errorf("duplicate WHEEL Tag %q", tag)
+					}
+					if int64(len(tag)) > maxWheelMetadataMemberBytes-tagBytes {
+						return fmt.Errorf("expanded WHEEL tags exceed %d bytes", maxWheelMetadataMemberBytes)
+					}
+					tagBytes += int64(len(tag))
+					tags[tag] = true
+				}
 			}
 			return nil
 		})

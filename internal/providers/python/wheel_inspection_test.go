@@ -192,7 +192,6 @@ func TestOrdinaryWheelTagNormalizationRejectsMalformedTags(t *testing.T) {
 		{"duplicate internal tags", "py3-none-any", "Tag: PY3-none-ANY\nTag: py3-none-any\n"},
 		{"unicode filename tag", "py3-none-K", "Tag: py3-none-k\n"},
 		{"unicode internal tag", "py3-none-k", "Tag: py3-none-K\n"},
-		{"compressed internal tag", "Py2.Py3-none-any", "Tag: Py2.Py3-none-any\n"},
 		{"uppercase extension", "py3-none-any.WHL", "Tag: py3-none-any\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
