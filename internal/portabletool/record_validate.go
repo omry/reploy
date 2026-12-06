@@ -671,19 +671,53 @@ func ProjectWheelFilenameV1(filename string) (WheelFilenameProjectionV1, error) 
 	if len(parts) == 6 && !portableToolCatalogWheelBuildTagV1(parts[2]) {
 		return WheelFilenameProjectionV1{}, fmt.Errorf("wheel filename contains an invalid build tag")
 	}
+	tags, err := ExpandWheelTagV1(strings.Join(parts[len(parts)-3:], "-"))
+	if err != nil {
+		return WheelFilenameProjectionV1{}, fmt.Errorf("wheel filename: %w", err)
+	}
+	return WheelFilenameProjectionV1{
+		Distribution:     portableToolPythonNormalizeDistributionNameV1(parts[0]),
+		EcosystemVersion: parts[1],
+		Tags:             tags,
+	}, nil
+}
+
+// ExpandWheelTagV1 expands one possibly dot-compressed compatibility tag into
+// sorted, unique canonical tags. The Cartesian product and its total bytes are
+// bounded before allocation. Individual catalog and binding tags must still use
+// ValidateWheelTagV1.
+func ExpandWheelTagV1(tag string) ([]string, error) {
+	parts := strings.Split(tag, "-")
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("wheel tag must contain exactly three hyphen-separated components")
+	}
 	groups := [][]string{
-		strings.Split(parts[len(parts)-3], "."), strings.Split(parts[len(parts)-2], "."), strings.Split(parts[len(parts)-1], "."),
+		strings.Split(parts[0], "."), strings.Split(parts[1], "."), strings.Split(parts[2], "."),
 	}
 	count := 1
 	for _, group := range groups {
-		if len(group) == 0 || len(group) > portableToolCatalogMaxReferencesV1/count {
-			return WheelFilenameProjectionV1{}, fmt.Errorf("wheel filename expands to more than %d compatibility tags", portableToolCatalogMaxReferencesV1)
+		if len(group) > portableToolCatalogMaxReferencesV1/count {
+			return nil, fmt.Errorf("wheel tag expands to more than %d compatibility tags", portableToolCatalogMaxReferencesV1)
 		}
 		count *= len(group)
 		for _, component := range group {
 			if !portableToolCatalogWheelTagComponentV1(component) {
-				return WheelFilenameProjectionV1{}, fmt.Errorf("wheel filename contains an invalid compatibility tag")
+				return nil, fmt.Errorf("wheel tag contains an invalid compatibility component %q", component)
 			}
+		}
+	}
+	// Count bounds alone can amplify a long component into large allocations.
+	// Each tag has two hyphens, and every component repeats once per combination
+	// of the other two groups. Check the budget before multiplying or allocating.
+	const maxExpandedBytes = 1 << 20
+	expandedBytes := 2 * count
+	for _, group := range groups {
+		repetitions := count / len(group)
+		for _, component := range group {
+			if len(component) > (maxExpandedBytes-expandedBytes)/repetitions {
+				return nil, fmt.Errorf("expanded wheel tags exceed %d bytes", maxExpandedBytes)
+			}
+			expandedBytes += len(component) * repetitions
 		}
 	}
 	tags := make([]string, 0, count)
@@ -692,7 +726,7 @@ func ProjectWheelFilenameV1(filename string) (WheelFilenameProjectionV1, error) 
 			for _, platformTag := range groups[2] {
 				tag := pythonTag + "-" + abiTag + "-" + platformTag
 				if err := ValidateWheelTagV1(tag); err != nil {
-					return WheelFilenameProjectionV1{}, fmt.Errorf("wheel filename contains an invalid compatibility tag")
+					return nil, err
 				}
 				tags = append(tags, tag)
 			}
@@ -701,14 +735,10 @@ func ProjectWheelFilenameV1(filename string) (WheelFilenameProjectionV1, error) 
 	sort.Strings(tags)
 	for index := 1; index < len(tags); index++ {
 		if tags[index-1] == tags[index] {
-			return WheelFilenameProjectionV1{}, fmt.Errorf("wheel filename compatibility tags must be unique")
+			return nil, fmt.Errorf("wheel compatibility tags must be unique")
 		}
 	}
-	return WheelFilenameProjectionV1{
-		Distribution:     portableToolPythonNormalizeDistributionNameV1(parts[0]),
-		EcosystemVersion: parts[1],
-		Tags:             tags,
-	}, nil
+	return tags, nil
 }
 
 func validatePortableToolCatalogProbeV1(probe portableToolCatalogProbeV1) error {

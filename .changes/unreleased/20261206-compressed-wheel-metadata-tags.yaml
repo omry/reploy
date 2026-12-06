@@ -1,0 +1,2 @@
+kind: Fixed
+body: Accept compressed compatibility tags in Python wheel metadata, including wheels such as rignore that declare multiple manylinux platforms in one Tag field.
