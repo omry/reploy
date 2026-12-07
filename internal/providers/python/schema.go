@@ -297,7 +297,7 @@ func ValidateBundleV1(component string, bundle PythonBundleV1) error {
 		if index > 0 && bundle.Outputs[index-1].Name >= output.Name {
 			return fmt.Errorf("Python console scripts must be unique and sorted by name")
 		}
-		if err := blueprint.ValidateProviderIdentifier("Python console script", output.Name); err != nil {
+		if err := blueprint.ValidateExecutableOutputName("Python console script", output.Name); err != nil {
 			return err
 		}
 		if output.Distribution == "" || output.Distribution != NormalizeDistributionName(output.Distribution) || output.EntryPoint == "" {

@@ -54,7 +54,7 @@ func planPortablePythonAliasesV1(
 	for _, binding := range component.Bindings {
 		name := binding.CLI.Name
 		target := path.Join(runtimeRoot, "bin", name)
-		declaration, found := declarations["output_"+name]
+		declaration, found := declarations[pythonprovider.GeneratedOutputExecutableIDV1(name)]
 		if !found {
 			return nil, fmt.Errorf("portable Python alias %q has no generated executable declaration", name)
 		}

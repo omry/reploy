@@ -246,7 +246,7 @@ func validateExecutableEvidenceStructure(evidence ExecutableEvidence, allowEmpty
 	if err := blueprint.ValidateContributionReference("executable evidence contribution", evidence.Output.Component); err != nil {
 		return err
 	}
-	if err := blueprint.ValidateProviderIdentifier("executable evidence output", evidence.Output.Name); err != nil {
+	if err := blueprint.ValidateExecutableOutputName("executable evidence output", evidence.Output.Name); err != nil {
 		return err
 	}
 	if err := validateAbsoluteLinuxPath("executable invocation path", evidence.InvocationPath); err != nil {
