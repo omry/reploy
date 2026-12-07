@@ -37,7 +37,7 @@ func resolveNames(environment EnvironmentSyntax) (string, string, error) {
 
 func validatePortableName(field string, name string) error {
 	if !portableNamePattern.MatchString(name) || strings.HasSuffix(name, ".") {
-		return fmt.Errorf("%s must be a portable basename using letters, numbers, '.', '_', or '-'", field)
+		return fmt.Errorf("%s %q must be a portable basename using letters, numbers, '.', '_', or '-'", field, name)
 	}
 	stem, _, _ := strings.Cut(name, ".")
 	if windowsReservedNames[strings.ToUpper(stem)] {
@@ -52,6 +52,14 @@ func ValidateEnvironmentID(field string, name string) error {
 	return validatePortableName(field, name)
 }
 
+// ValidateExecutableOutputName validates a provider-supplied executable output
+// basename (such as a Python console-script filename) using the portable
+// basename grammar while keeping component, option, and internal identifier
+// rules restricted to ValidateProviderIdentifier.
+func ValidateExecutableOutputName(field string, name string) error {
+	return validatePortableName(field, name)
+}
+
 func validateProviderIdentifier(field string, name string) error {
 	if !providerIdentifierPattern.MatchString(name) {
 		return fmt.Errorf("%s must match [a-z][a-z0-9_-]*", field)
@@ -59,7 +67,7 @@ func validateProviderIdentifier(field string, name string) error {
 	return nil
 }
 
-// ValidateProviderIdentifier applies the shared component, option, and output
+// ValidateProviderIdentifier applies the shared component, option, and internal
 // identifier grammar at command and overlay boundaries outside this package.
 func ValidateProviderIdentifier(field string, name string) error {
 	return validateProviderIdentifier(field, name)

@@ -140,7 +140,7 @@ func ValidateRuntimePolicyV1(policy RuntimePolicyV1) error {
 			if err := blueprint.ValidateContributionReference("runtime executable contribution", output.Component); err != nil {
 				return fmt.Errorf("runtime plan %q: %w", plan.ID, err)
 			}
-			if err := blueprint.ValidateProviderIdentifier("runtime executable output", output.Name); err != nil {
+			if err := blueprint.ValidateExecutableOutputName("runtime executable output", output.Name); err != nil {
 				return fmt.Errorf("runtime plan %q: %w", plan.ID, err)
 			}
 			if outputIndex > 0 && compareRuntimeOutputs(plan.Executables[outputIndex-1], output) >= 0 {

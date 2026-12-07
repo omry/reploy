@@ -143,7 +143,7 @@ func ValidateResolvedBundlePayload(payload ResolvedBundleIdentityV1, validateOwn
 		if err := blueprint.ValidateContributionReference("resolved output contribution", output.SupplierComponent); err != nil {
 			return err
 		}
-		if err := blueprint.ValidateProviderIdentifier("resolved output name", output.Name); err != nil {
+		if err := blueprint.ValidateExecutableOutputName("resolved output name", output.Name); err != nil {
 			return err
 		}
 		if err := validateAbsoluteLinuxPath("resolved output invocation path", output.Candidate.InvocationPath); err != nil {

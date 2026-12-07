@@ -236,7 +236,7 @@ func validateRealizedCatalogOutput(output RealizedOutput) error {
 	if err := blueprint.ValidateContributionReference("catalog output contribution", output.SupplierComponent); err != nil {
 		return err
 	}
-	if err := blueprint.ValidateProviderIdentifier("catalog output name", output.Name); err != nil {
+	if err := blueprint.ValidateExecutableOutputName("catalog output name", output.Name); err != nil {
 		return err
 	}
 	if err := validateAbsoluteLinuxPath("catalog output invocation path", output.Candidate.InvocationPath); err != nil {
