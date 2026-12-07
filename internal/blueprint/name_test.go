@@ -53,9 +53,42 @@ func TestValidateProviderIdentifier(t *testing.T) {
 			t.Fatalf("validateProviderIdentifier(%q): %v", name, err)
 		}
 	}
-	for _, name := range []string{"", "Application", "3python", "python.env", "python/env", "python env"} {
+	for _, name := range []string{"", "Application", "3python", "python.env", "py.test", "demo.tool", "python/env", "python env"} {
 		if err := validateProviderIdentifier("component", name); err == nil {
 			t.Fatalf("validateProviderIdentifier(%q) succeeded", name)
+		}
+		if err := ValidateProviderIdentifier("component", name); err == nil {
+			t.Fatalf("ValidateProviderIdentifier(%q) succeeded", name)
+		}
+	}
+}
+
+func TestValidateExecutableOutputName(t *testing.T) {
+	for _, name := range []string{"pytest", "py.test", "demo.tool", "my.tool-1_2", "2to3", "Tool.CLI"} {
+		if err := ValidateExecutableOutputName("output", name); err != nil {
+			t.Fatalf("ValidateExecutableOutputName(%q): %v", name, err)
+		}
+	}
+	for _, name := range []string{
+		"",
+		".",
+		"..",
+		".hidden",
+		"demo.",
+		"../escape",
+		"dir/script",
+		`dir\script`,
+		"/usr/bin/pytest",
+		"-flag",
+		"bad name",
+		"bad\x00name",
+		"bad\nname",
+		"bad\x1bname",
+		"CON",
+		"NUL.exe",
+	} {
+		if err := ValidateExecutableOutputName("output", name); err == nil {
+			t.Fatalf("ValidateExecutableOutputName(%q) succeeded", name)
 		}
 	}
 }

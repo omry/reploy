@@ -312,7 +312,7 @@ func ValidateNodeSpec(node NodeSpec) error {
 		if !componentSet[output.SupplierComponent] {
 			return fmt.Errorf("output %q references component %q outside its node", output.Name, output.SupplierComponent)
 		}
-		if err := blueprint.ValidateProviderIdentifier("output name", output.Name); err != nil {
+		if err := blueprint.ValidateExecutableOutputName("output name", output.Name); err != nil {
 			return err
 		}
 		if output.Kind != OutputKindExecutable {

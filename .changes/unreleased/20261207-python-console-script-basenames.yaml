@@ -1,0 +1,2 @@
+kind: Fixed
+body: Validate Python console-script output names as safe executable basenames across bundle, materialization, catalog, lock, and runtime-policy boundaries, accepting dotted entry points such as pytest's py.test while preserving path containment and internal identifier rules.

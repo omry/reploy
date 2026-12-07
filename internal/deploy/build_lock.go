@@ -562,7 +562,7 @@ func validateQualifiedOutput(output providers.QualifiedOutput) error {
 	if err := blueprint.ValidateContributionReference("qualified output contribution", output.Component); err != nil {
 		return err
 	}
-	return blueprint.ValidateProviderIdentifier("qualified output name", output.Name)
+	return blueprint.ValidateExecutableOutputName("qualified output name", output.Name)
 }
 
 func compareLockedEdges(left providers.ProviderEdgeV1, right providers.ProviderEdgeV1) int {

@@ -1,10 +1,12 @@
 package python
 
 import (
+	"encoding/hex"
 	"fmt"
 	"path"
 	"sort"
 
+	"github.com/omry/reploy/internal/blueprint"
 	providerapi "github.com/omry/reploy/internal/providers"
 )
 
@@ -79,7 +81,7 @@ func (ComponentProvider) Materialize(input providerapi.MaterializeInput) (provid
 	generated := make([]providerapi.GeneratedExecutableDeclaration, 0, len(bundle.Outputs)+1)
 	for _, output := range bundle.Outputs {
 		generated = append(generated, providerapi.GeneratedExecutableDeclaration{
-			ID: "output_" + output.Name, Path: output.Path, ExclusiveRoot: venvRoot,
+			ID: GeneratedOutputExecutableIDV1(output.Name), Path: output.Path, ExclusiveRoot: venvRoot,
 			ValidationPolicy: providerapi.ValidationPolicyCompatible,
 		})
 	}
@@ -116,6 +118,19 @@ func (ComponentProvider) Materialize(input providerapi.MaterializeInput) (provid
 		return providerapi.MaterializationTransaction{}, fmt.Errorf("build Python materialization transaction: %w", err)
 	}
 	return transaction, nil
+}
+
+// GeneratedOutputExecutableIDV1 returns the deterministic internal
+// generated-executable declaration ID for one Python console script.
+// Names that already satisfy ValidateProviderIdentifier keep the legacy
+// "output_<name>" ID; other valid executable basenames use a collision-free
+// lowercase hex "pyoutput_<hex>" identifier so internal declaration IDs retain
+// the strict provider-identifier grammar.
+func GeneratedOutputExecutableIDV1(name string) string {
+	if blueprint.ValidateProviderIdentifier("Python console script", name) == nil {
+		return "output_" + name
+	}
+	return "pyoutput_" + hex.EncodeToString([]byte(name))
 }
 
 func clonePythonImageConfig(policy providerapi.ImageConfigPolicy) providerapi.ImageConfigPolicy {
