@@ -1,0 +1,295 @@
+{
+  "schema_version": 2,
+  "slices": [
+    {
+      "id": "reploy-app-run-recovery/1",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[reploy-app-run-recovery/1] Add typed history settings and preserve image reuse",
+        "responsibility": "Own the optional blueprint history settings model, strict syntax, normalized resolved/persisted form and operational update integration. Keep the existing full-content digest and reuse eligibility. No second digest or CurrentBuildMatches change. Prerequisite: approved requirements/HLD; completion establishes the settings contract consumed by the store.",
+        "paths": [
+          "internal/blueprint/model.go",
+          "internal/blueprint/syntax.go",
+          "internal/blueprint/resolve.go",
+          "internal/blueprint/resolved_document_v1.go",
+          "internal/blueprint/syntax_test.go",
+          "internal/blueprint/resolve_test.go",
+          "internal/blueprint/resolved_document_v1_test.go",
+          "internal/dockerdeploy/current_build_reuse_test.go",
+          "internal/dockerdeploy/provider_install_path_updates_integration_test.go"
+        ],
+        "dependencies": [],
+        "acceptance": [
+          "History requirements: omitted/explicit defaults preserve old canonical bytes; limit0..1000 and optional whole-second max_age validate strictly; null/unknown/overflow reject. Compound duration grammar and help examples agree (30d, 1d12h); repeated/out-of-order/fractional/sign/overflow cases refuse.",
+          "Settings update requirement: actual stage -> build -> existing reuse/rebind -> install preserves eligible image identity, changes full lock/generation as needed and transfers effective settings.",
+          "Requirements4/6: identity-policy/application-tools/source-builder/Python/cache restrictions remain; Settings do not enter derived runtime/package/verifier inputs; queued old-generation work needs retry."
+        ]
+      },
+      "display": {
+        "summary": "Add typed history settings and preserve image reuse",
+        "production": [
+          120,
+          160
+        ],
+        "tests": [
+          240,
+          340
+        ]
+      }
+    },
+    {
+      "id": "reploy-app-run-recovery/2",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[reploy-app-run-recovery/2] Persist app ownership, terminal history and caller receipts",
+        "responsibility": "Own deploy-layer app ownership, history/retention, non-mutating lease probes and portable exclusive caller-file publication. Build on slice1 settings and existing operation locks, atomic state and fsowner. Count shared foundation code/tests once here. Do not launch containers or add a controller. Completion provides durable primitives for lifecycle consumers.",
+        "paths": [
+          "internal/deploy/live_run_queue.go",
+          "internal/deploy/live_run_queue_file.go",
+          "internal/deploy/live_run_queue_test.go",
+          "internal/deploy/live_run_queue_file_test.go",
+          "internal/deploy/control_lease.go",
+          "internal/deploy/control_lease_test.go",
+          "internal/deploy/terminal_removal_guard.go",
+          "internal/deploy/terminal_removal_guard_test.go",
+          "internal/deploy/app_invocation.go",
+          "internal/deploy/app_invocation_test.go",
+          "internal/deploy/run_history.go",
+          "internal/deploy/run_history_test.go",
+          "internal/deploy/run_id_file.go",
+          "internal/deploy/run_id_file_unix.go",
+          "internal/deploy/run_id_file_windows.go",
+          "internal/deploy/run_id_file_test.go",
+          "internal/dockerdeploy/desired_state_stage.go",
+          "internal/dockerdeploy/desired_state_stage_test.go",
+          "internal/dockerdeploy/provider_install_run.go",
+          "internal/dockerdeploy/provider_install_run_test.go",
+          "internal/dockerdeploy/provider_install_backend.go"
+        ],
+        "dependencies": [
+          "reploy-app-run-recovery/1"
+        ],
+        "acceptance": [
+          "Requirements1/6: admitting ownership precedes complete exclusive durable ID file; existing paths/races, link/rename/sync/ownership failure never permit workload start or remove caller path.",
+          "Requirements2/3: absent optional app array preserves old bytes; strict partial-modern/duplicate/oversize/enum/identity validation; all queue copy/removal/dedup/lease predicates retain app owners after scheduling removal.",
+          "History requirements: 8KiB records, 256 protected including wait/backlog; default100/no age, count0/max1000, explicit age, rollback and per-deployment separation. Limit pressure never evicts ownership.",
+          "Requirements3/5: fault every queue/history/receipt prefix; terminal projection before retirement; replay retains time/facts, read does not repair; publication failure keeps repairable ownership.",
+          "Portable foundation: native OS receipt publication and existing-file lease probes; queries do not create/unlink lease files; ownership applied before hard-link publication.",
+          "Private record numbers use canonical decimal strings and times UTC RFC3339 strings; actual canonical encoding round-trips and actual encoded 8KiB bounds pass, while public outputs retain HLD numbers.",
+          "Modern AppInvocations never create Cleanup rows; duplicate modern owner/Cleanup RunID refuses, eliminating legacy name-removal reachability.",
+          "Successful stage/install invoke shared prune under destination lock after state publication; failure warns without failing committed settings or losing ownership; source and destination histories stay independent.",
+          "Modern scheduling Container stays empty and RecoverLiveRunQueueV1 skips legacy cleanup synthesis for modern IDs; dead-owner-after-create fault keeps queue valid and modern owner recoverable without Cleanup rows."
+        ]
+      },
+      "display": {
+        "summary": "Persist app ownership, terminal history and caller receipts",
+        "production": [
+          420,
+          600
+        ],
+        "tests": [
+          590,
+          830
+        ]
+      }
+    },
+    {
+      "id": "reploy-app-run-recovery/3",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[reploy-app-run-recovery/3] Capture app lifecycle facts before cleanup and recover lost owners",
+        "responsibility": "Own app receipt wiring/admission, create/start intents, pinned ID/labels, result capture, completion/interrupt ordering and next-mutator recovery. Use slice2 store and slice1 settings. Keep shells and mapped guards unchanged. Introduce shared verified ordinary-app settlement machinery for slice5 to reuse, without exposing unreviewed user policy.",
+        "paths": [
+          "internal/dockerdeploy/command_execution.go",
+          "internal/dockerdeploy/command_execution_test.go",
+          "internal/dockerdeploy/current_app_command_run.go",
+          "internal/dockerdeploy/current_app_command_run_test.go",
+          "internal/dockerdeploy/current_shell_run.go",
+          "internal/dockerdeploy/current_shell_run_test.go",
+          "internal/dockerdeploy/live_run_container.go",
+          "internal/dockerdeploy/live_run_container_test.go",
+          "internal/dockerdeploy/live_run_admission.go",
+          "internal/dockerdeploy/live_run_admission_test.go",
+          "internal/dockerdeploy/live_run_recovery.go",
+          "internal/dockerdeploy/live_run_recovery_test.go",
+          "internal/dockerdeploy/docker_endpoint.go",
+          "internal/dockerdeploy/docker_endpoint_test.go",
+          "internal/dockerdeploy/config.go",
+          "internal/dockerdeploy/config_test.go",
+          "internal/cli/cli.go",
+          "internal/cli/cli_test.go"
+        ],
+        "dependencies": [
+          "reploy-app-run-recovery/2"
+        ],
+        "acceptance": [
+          "Requirements1/4/5: receipt preflight before recovery/preparation; all await/conflict/cancel/generation-change/abort branches leave never-started or unresolved facts. App passthrough/TTY/stdout/stderr/output and mapped refusal remain.",
+          "Requirements2/3: app only drops --rm, persists endpoint/planned labels before create and ID/start intent before execution; full ID/labels gate control; dispatched errors remain uncertain absent actual non-dispatch proof.",
+          "Requirement4: capture native result outside build lock; deferred30s completion preserves native or attach compatibility exit with warning; unknown structured exit null; disagreement uses engine; real removal/integrity/output errors stay failures.",
+          "Requirements3/5: own Ctrl-C stop precedes deployment lock wait; config hook cannot remove before captured facts commit; client/stop race first facts win; stale client never resurrects retired owner.",
+          "Requirements3/6: next-mutator recovery shares existing2s budget, preserves uncertain creates/non-scheduling owners/pending publication, and never equates lease/boot loss with resource settlement.",
+          "Requirement4: current-shell shared-planner/runner regression retains --rm, authority and cleanup behavior; controlled sessions unchanged.",
+          "Daemon ID is persisted before create and compared/bracketed for control/absence; same endpoint with different daemon cannot establish cleanup/abandon eligibility. Existing info-query adapter and native restart/data-store evidence required.",
+          "Lost owner with exited container but no durable cause preserves engine result and null terminal_cause; no invented natural/interrupted claim.",
+          "Live dispatched-create errors perform one bounded2s discovery/cleanup attempt and never start/abandon; absent/uncertain outcome retains owner with closed lease and original launch error. Existing caller-cancellable unbounded create lock hold is documented/tested; other requests honor their deadlines.",
+          "Ctrl-C during create after daemon actually creates: detached2s error settlement can still discover/clean; expiry retains honest uncertainty and caller error. Out-of-range engine exit becomes unobserved, never record corruption."
+        ]
+      },
+      "display": {
+        "summary": "Capture app lifecycle facts before cleanup and recover lost owners",
+        "production": [
+          450,
+          630
+        ],
+        "tests": [
+          600,
+          870
+        ]
+      }
+    },
+    {
+      "id": "reploy-app-run-recovery/4",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[reploy-app-run-recovery/4] Expose read-only run observations and history listing",
+        "responsibility": "Own typed observation snapshots and runs list/inspect CLI formats, budgets and errors. Depend on slice3 lifecycle facts and slice2 non-mutating lease reader. No recovery, history repair, pruning or engine mutation. Completion supplies the public observation contract used by automated callers and stop results.",
+        "paths": [
+          "internal/cli/runs.go",
+          "internal/cli/runs_test.go",
+          "internal/dockerdeploy/live_runs.go",
+          "internal/dockerdeploy/live_runs_test.go",
+          "internal/dockerdeploy/run_observation.go",
+          "internal/dockerdeploy/run_observation_test.go"
+        ],
+        "dependencies": [
+          "reploy-app-run-recovery/3"
+        ],
+        "acceptance": [
+          "Requirements2/5: all list formats and inspect preserve filesystem bytes/lease files; snapshots/probes under lock, engine inspect after unlocking; list has no engine call.",
+          "Requirement2: exact run-inspect-v1/runs-list-v1 enums, sources/times/unknowns/coverage, queue order, --all dedup, orphaned text status and legacy assurance; missing does not mean never ran.",
+          "Requirements2/4: one10s default overall budget includes lock wait and engine; earlier global preflight deadline wins; no fallback endpoint, auth, build or repair.",
+          "Requirements2/5: not-found/unreachable valid observations exit0; state/access/lock failures exit1 with bounded JSON errors; invalid options exit2; corruption never silently skipped.",
+          "Read-only inspect compares/brackets recorded daemon identity after unlock; replaced or unavailable daemon reports mismatch/unknown, never absent from the wrong engine; list still does no engine calls."
+        ]
+      },
+      "display": {
+        "summary": "Expose read-only run observations and history listing",
+        "production": [
+          220,
+          330
+        ],
+        "tests": [
+          350,
+          510
+        ]
+      }
+    },
+    {
+      "id": "reploy-app-run-recovery/5",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[reploy-app-run-recovery/5] Bound stop and abandonment across control and teardown",
+        "responsibility": "Own runs stop/abandon, shared deadline-aware settlement integration, force/drain and every teardown/removal path. Depend on slice3 verified lifecycle machinery and slice4 result model; reuse slice2 transactions. No generic forget, late-container control after committed abandon, or widened identity authority.",
+        "paths": [
+          "internal/cli/runs.go",
+          "internal/cli/runs_test.go",
+          "internal/dockerdeploy/live_runs.go",
+          "internal/dockerdeploy/live_runs_test.go",
+          "internal/dockerdeploy/run_control.go",
+          "internal/dockerdeploy/run_control_test.go",
+          "internal/dockerdeploy/control_admission.go",
+          "internal/dockerdeploy/control_admission_test.go",
+          "internal/dockerdeploy/control_admission_modes.go",
+          "internal/dockerdeploy/control_admission_modes_test.go",
+          "internal/dockerdeploy/provider_uninstall_run.go",
+          "internal/dockerdeploy/provider_uninstall_run_test.go",
+          "internal/dockerdeploy/provider_uninstall_remove_dir.go",
+          "internal/dockerdeploy/provider_uninstall_remove_dir_test.go",
+          "internal/dockerdeploy/provider_uninstall_pending_remove.go",
+          "internal/dockerdeploy/provider_uninstall_pending_remove_test.go",
+          "internal/dockerdeploy/staged_deployment_remove.go",
+          "internal/dockerdeploy/staged_deployment_remove_test.go"
+        ],
+        "dependencies": [
+          "reploy-app-run-recovery/3",
+          "reploy-app-run-recovery/4"
+        ],
+        "acceptance": [
+          "Requirements3/5: one30s stop budget including lock/engine/final publication; persist other-actor intent before effect; reserve bounded publication time; retry never starts work.",
+          "Requirements3/4: queued/admitting cancellation and start race cannot launch after stop; exact endpoint/ID/labels precede stop/removal and post-removal absence verification; legacy remains explicitly weaker, never modern fallback.",
+          "Approved abandonment: require ack, lost owner and absent uncertain create at reachable pinned endpoint; refuse known/mismatched/active/unreachable cases; intent -> history -> retirement; repair never controls even a late matching container; unknown truth retained.",
+          "Requirements3/6: force/drain total30s settlement shares fair grace and reserved forced/publication half; commit per-target progress; retry skips completed targets; no multiplicative deadline or evidence deletion on expiry.",
+          "Requirements3/5: every provider/staged removal guard refuses pending app owners/projections; only committed exact abandon releases its selected slot; unreachable endpoint and foreign-name collision remain blockers.",
+          "Requirement4: run-stop-v1 action/complete/unknown/error and native command behavior match HLD; unavailable is incomplete even with exit0.",
+          "Exact run-abandon-v1 action abandoned/none, management_released and cleanup_verified:false, distinct status/text and unavailable exit1; limit0/idempotency coverage matches HLD."
+        ]
+      },
+      "display": {
+        "summary": "Bound stop and abandonment across control and teardown",
+        "production": [
+          490,
+          740
+        ],
+        "tests": [
+          600,
+          850
+        ]
+      }
+    },
+    {
+      "id": "reploy-app-run-recovery/6",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[reploy-app-run-recovery/6] Qualify complete recovery journeys and publish user guidance",
+        "responsibility": "Own integrated and native-platform qualification plus shipped reference/help/Changie documentation not counted by earlier slices. Prerequisite: all five functional slices. Establish parent outcome with existing CI/test mechanisms and actual host evidence; no consumer port or multi-identity rebase. Design does not pre-approve any missing evidence.",
+        "paths": [
+          "internal/dockerdeploy/app_run_recovery_integration_test.go",
+          "internal/cli/runs_integration_test.go",
+          "tools/e2e/smoke_unix",
+          "tools/e2e/smoke_windows.ps1",
+          "tools/e2e/smoke_windows_followups.ps1",
+          "README.md",
+          ".changes/unreleased"
+        ],
+        "dependencies": [
+          "reploy-app-run-recovery/1",
+          "reploy-app-run-recovery/2",
+          "reploy-app-run-recovery/3",
+          "reploy-app-run-recovery/4",
+          "reploy-app-run-recovery/5"
+        ],
+        "acceptance": [
+          "Requirements1..6: complete equivalent normal/nonzero, caller/receipt loss -> inspect -> exact stop/recovery -> fresh invocation journeys; two deployments/concurrent work, queue cancel, stale identity, unreachable engine, timeout, delayed create and output failure.",
+          "History/amendments: settings-only stage/build/install, count/age/clock pressure, protected cap, terminal write crash/retry, acknowledged abandon/late create and teardown exercise full paths.",
+          "Portability requirement: distinct native Linux amd64/arm64, macOS amd64/arm64 and Windows amd64/arm64 filesystem/lock/publication and Docker recovery evidence; cross-compiles/optional/skipped Docker smoke do not prove it. Missing evidence stays pending unless owner accepts a named gap.",
+          "Requirement4: shipped examples show fresh caller file per intended invocation, limited recent history, explicit unknowns/abandonment, deadlines/grace/refusal compatibility and downgrade restrictions; Changie fragment included. Document compound max_age grammar and existing unbounded create lock wait explicitly.",
+          "Scope boundary: no agent benchmark/chat, credential import, new backend, consumer migration, blocked campaign repair or rebase.",
+          "Qualify stable daemon IDs on all currently supported engine paths and disclose new no-ID pre-create refusal; empty/unstable supported identity returns to affected HLD decision rather than silent fallback; info probe granularity respects existing shared budgets."
+        ]
+      },
+      "display": {
+        "summary": "Qualify complete recovery journeys and publish user guidance",
+        "production": [
+          0,
+          40
+        ],
+        "tests": [
+          370,
+          600
+        ]
+      }
+    }
+  ]
+}
