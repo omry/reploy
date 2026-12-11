@@ -39,6 +39,11 @@ func EncodeResolvedDocumentV1(document Document) (ResolvedDocumentV1, error) {
 		return "", err
 	}
 	document.Environment.Runtime.IdentityMapping = canonicalIdentityMappingV1(document.Environment.Runtime.IdentityMapping)
+	settings, err := canonicalEnvironmentSettings(document.Environment.Settings)
+	if err != nil {
+		return "", err
+	}
+	document.Environment.Settings = settings
 	payload, err := json.Marshal(resolvedDocumentEnvelopeV1{Schema: ResolvedDocumentSchemaV1, Document: document})
 	if err != nil {
 		return "", fmt.Errorf("encode resolved blueprint: %w", err)
