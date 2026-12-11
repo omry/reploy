@@ -1,6 +1,6 @@
 ---
 status: Active
-updated: 2026-11-01
+updated: 2026-12-08
 summary: Active planning surface for Reploy design and implementation gaps.
 ---
 
@@ -41,6 +41,23 @@ This file is the day-to-day queue for design and implementation gaps.
       during bounded cleanup, then force containment when necessary. Use an
       independent hotfix PR and complete its review/check gates before returning
       to milestone delivery. Delivery is active; the F/G design PR is approved.
+
+- [ ] `P1` Assess a raw app-command output hotfix for active Autosec trials.
+      Follow [the consumer evidence and acceptance checks](consumers/autosec.md#raw-command-streams).
+      Prefer an explicit opt-out from line prefixes that preserves stdout and
+      stderr bytes and keeps Reploy diagnostics separate. Reconcile with #72's
+      redirected-prefix requirement without silently changing existing defaults.
+      Qualify the actual piped app-command path before selecting a hotfix.
+
+- [ ] `P2` Triage remaining active Autosec command gaps and identify bounded
+      hotfixes. Use [the consumer record](consumers/autosec.md) for run receipts,
+      per-command working directory and public environment, execution deadlines,
+      repeated-run latency, and image reuse across runtime configurations.
+      Assess an output-path overlap diagnostic with the existing P1 output
+      contract below. Keep warm sessions, nested mount carve-outs, and abrupt
+      client-death ownership as separate design work unless an existing primitive
+      satisfies the required behavior. Do not make Autosec wait for a combined
+      redesign when an independently useful correction can ship sooner.
 
 - [ ] `P2` Evaluate an operator-authorized host-session service profile for
       distribution-packaged SSH. Follow [the consumer requirements and evidence](consumers/packaged-ssh.md).
@@ -147,6 +164,10 @@ This file is the day-to-day queue for design and implementation gaps.
       reject unsafe targets before contacting Docker. Add cross-platform
       integration tests proving a root workload can create the requested
       outputs but cannot reach the destination parent or unrelated host data.
+      Include [Autosec's host-trusted record separation](consumers/autosec.md#host-trusted-files-and-output-paths):
+      assess a bounded diagnostic when an output destination overlaps an existing
+      writable bind. Keep authoritative host records outside workload-writable
+      storage; output artifacts remain untrusted even without such overlap.
 
 - [ ] `P1` Add blueprint-configured control-runtime modes.
       Let blueprints select `embedded` or `path` independently for staging and

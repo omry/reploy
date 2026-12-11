@@ -5,6 +5,7 @@ it into a subdirectory only when that improves navigation.
 
 | Consumer | Current need | Status | Next step |
 | --- | --- | --- | --- |
+| [Autosec](autosec.md) | Reliable, auditable sandbox commands for active security trials through Secbox | Active consumer; feedback evaluated, product gaps remain | Assess raw-output and output-path diagnostic hotfixes; prioritize remaining command needs |
 | [RDA](rda.md) | Graceful launcher cancellation that permits application cleanup and result publication | Failure reproduced; native-only fix under verification | Complete real-CLI regressions, independent review and standalone PR approval before F/G delivery |
 | [Packaged SSH](packaged-ssh.md) | Distribution-maintained packaged SSH with direct host sessions | Request evaluated; separate host-authority capability, design unapproved | Agree minimum disposable-host scope and required authority; preserve E priority |
 | [OmegaFlow](omegaflow.md) | Public preparation inspection and admission of the inspected workload; separate private-endpoint dependency | Requirements/HLD approved; LLD unfinished and paused for E | Resume detailed engineering when prioritized |

@@ -2,6 +2,7 @@ package blueprint
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -703,5 +704,94 @@ func TestResolvedMinimalGolden(t *testing.T) {
 	normalizedWant := strings.ReplaceAll(string(want), "\r\n", "\n")
 	if strings.TrimSpace(string(actual)) != strings.TrimSpace(normalizedWant) {
 		t.Fatalf("resolved golden mismatch\nactual:\n%s\nwant:\n%s", actual, want)
+	}
+}
+
+func resolveRunHistorySettings(t *testing.T, settings string) (*EnvironmentSettings, error) {
+	t.Helper()
+	source, err := Decode([]byte(blueprintWithSettings(settings)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := Resolve(source)
+	if err != nil {
+		return nil, err
+	}
+	return document.Environment.Settings, nil
+}
+
+func TestResolveRunHistoryDefaultsNormalizeToNil(t *testing.T) {
+	for name, settings := range map[string]string{
+		"omitted":          "",
+		"empty settings":   "  settings: {}\n",
+		"empty history":    "  settings:\n    run_history: {}\n",
+		"explicit default": "  settings:\n    run_history:\n      limit: 100\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			resolved, err := resolveRunHistorySettings(t, settings)
+			if err != nil || resolved != nil {
+				t.Fatalf("settings = %#v, error = %v", resolved, err)
+			}
+			if (Environment{Settings: resolved}).EffectiveRunHistory() != (RunHistorySettings{Limit: DefaultRunHistoryLimit}) {
+				t.Fatal("default effective run history changed")
+			}
+		})
+	}
+}
+
+func TestResolveRunHistoryLimitBounds(t *testing.T) {
+	for _, limit := range []int{0, 1, 99, 101, 1000} {
+		resolved, err := resolveRunHistorySettings(t, fmt.Sprintf("  settings:\n    run_history:\n      limit: %d\n", limit))
+		if err != nil || resolved == nil || resolved.RunHistory.Limit != limit || resolved.RunHistory.MaxAgeSeconds != 0 {
+			t.Fatalf("limit %d: settings = %#v, error = %v", limit, resolved, err)
+		}
+	}
+	for _, limit := range []int{-1, 1001} {
+		if _, err := resolveRunHistorySettings(t, fmt.Sprintf("  settings:\n    run_history:\n      limit: %d\n", limit)); err == nil {
+			t.Fatalf("limit %d was accepted", limit)
+		}
+	}
+}
+
+func TestResolveRunHistoryMaxAgeKeepsDefaultLimit(t *testing.T) {
+	resolved, err := resolveRunHistorySettings(t, "  settings:\n    run_history:\n      max_age: 30d\n")
+	if err != nil || resolved == nil || *resolved.RunHistory != (RunHistorySettings{Limit: DefaultRunHistoryLimit, MaxAgeSeconds: 30 * 24 * 60 * 60}) {
+		t.Fatalf("settings = %#v, error = %v", resolved, err)
+	}
+}
+
+func TestParseRunHistoryMaxAge(t *testing.T) {
+	for value, want := range map[string]int64{
+		"30d": 30 * 86400, "1d12h": 36 * 3600, "1d2h3m4s": 86400 + 2*3600 + 3*60 + 4,
+		"90m": 90 * 60, "45s": 45, "0d1s": 1, "3650d": MaxRunHistoryAgeSeconds, "3649d23h59m60s": MaxRunHistoryAgeSeconds,
+	} {
+		got, err := ParseRunHistoryMaxAge(value)
+		if err != nil || got != want {
+			t.Fatalf("%q = %d, %v; want %d", value, got, err, want)
+		}
+	}
+	for _, value := range []string{
+		"", "0s", "0d0h", "3650d1s", "3651d", "1h1d", "1d1d", "12h1d", "1.5d", "1d0.5h",
+		"-1d", "+1d", "1w", "1y", "1M", "1D", "d", "30", "1d 12h", " 30d", "30d ",
+		"99999999999999999999d", "9223372036854775807s",
+	} {
+		if _, err := ParseRunHistoryMaxAge(value); err == nil {
+			t.Fatalf("%q was accepted", value)
+		}
+	}
+}
+
+func TestRunHistoryMaxAgeHelpExamplesParse(t *testing.T) {
+	for _, example := range []string{"30d", "1d12h"} {
+		if !strings.Contains(RunHistoryMaxAgeHelp, example) {
+			t.Fatalf("help %q omits example %q", RunHistoryMaxAgeHelp, example)
+		}
+		if _, err := ParseRunHistoryMaxAge(example); err != nil {
+			t.Fatalf("help example %q does not parse: %v", example, err)
+		}
+	}
+	_, err := ParseRunHistoryMaxAge("1h1d")
+	if err == nil || !strings.Contains(err.Error(), RunHistoryMaxAgeHelp) {
+		t.Fatalf("invalid max_age error = %v, want grammar help", err)
 	}
 }
