@@ -274,3 +274,101 @@ func TestValidateLiveRunQueueV1RejectsActiveEntryAfterReadyReservation(t *testin
 		t.Fatalf("invalid ready ordering error = %v", err)
 	}
 }
+
+func TestLiveRunQueueV1AbsentAppInvocationsKeepsLegacyBytes(t *testing.T) {
+	queue := NewLiveRunQueueV1()
+	queue.Runs = []LiveRunV1{liveRunFixture("run-0000000000000001", false)}
+	queue.Runs[0].Status = LiveRunStatusActiveV1
+	content, err := EncodeLiveRunQueueV1(queue)
+	want := `{"runs":[{"exclusive":false,"generation_reference":"reploy/env/demo:g-current","id":"run-0000000000000001","kind":"app","name":"export","status":"active"}],"schema":"live-run-queue-v1"}`
+	if err != nil || string(content) != want {
+		t.Fatalf("legacy bytes = %s, %v", content, err)
+	}
+	if clone := cloneLiveRunQueueV1(queue); clone.AppInvocations != nil {
+		t.Fatal("clone materialized an empty app array")
+	}
+	explicitEmpty := strings.Replace(want, `{"runs"`, `{"app_invocations":[],"runs"`, 1)
+	if _, err := DecodeLiveRunQueueV1([]byte(explicitEmpty)); err == nil {
+		t.Fatal("accepted a noncanonical empty app array")
+	}
+}
+
+func TestValidateLiveRunQueueV1RejectsModernOwnerConflicts(t *testing.T) {
+	owner := appOwnerFixtureV1(t, "run-0000000000000001")
+	for name, mutate := range map[string]func(*LiveRunQueueV1){
+		"partial owner": func(queue *LiveRunQueueV1) { queue.AppInvocations[0].Endpoint = "unix:///var/run/docker.sock" },
+		"duplicate":     func(queue *LiveRunQueueV1) { queue.AppInvocations = append(queue.AppInvocations, owner) },
+		"unsorted": func(queue *LiveRunQueueV1) {
+			queue.AppInvocations = []AppInvocationV1{appOwnerFixtureV1(t, "run-0000000000000002"), owner}
+		},
+		"legacy cleanup": func(queue *LiveRunQueueV1) {
+			queue.Cleanup = []LiveRunContainerCleanupV1{{Container: "c", RunID: owner.RunID, Kind: LiveRunKindAppV1, Name: "export", Reason: LiveRunRecoveryAbandonedOwnerV1}}
+		},
+		"session": func(queue *LiveRunQueueV1) {
+			session := controlledSessionOwnershipFixtureV1(t.TempDir(), owner.RunID, "g")
+			session.BootSession = owner.BootSession
+			queue.ControlledSessions = []ControlledSessionOwnershipV1{session}
+		},
+		"named row": func(queue *LiveRunQueueV1) { queue.Runs[0].Container = "reploy-app" },
+		"shell row": func(queue *LiveRunQueueV1) { queue.Runs[0].Kind = LiveRunKindShellV1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			queue := NewLiveRunQueueV1()
+			queue.Runs = []LiveRunV1{liveRunFixture(owner.RunID, false)}
+			queue.Runs[0].Status = LiveRunStatusActiveV1
+			queue.AppInvocations = []AppInvocationV1{owner}
+			if err := ValidateLiveRunQueueV1(queue); err != nil {
+				t.Fatal(err)
+			}
+			mutate(&queue)
+			if err := ValidateLiveRunQueueV1(queue); err == nil {
+				t.Fatal("accepted conflicting modern ownership")
+			}
+		})
+	}
+}
+
+func TestLiveRunQueueV1TransitionsRetainAppOwners(t *testing.T) {
+	queue := NewLiveRunQueueV1()
+	queue.AppInvocations = []AppInvocationV1{appOwnerFixtureV1(t, "run-0000000000000001"), appOwnerFixtureV1(t, "run-0000000000000002")}
+	queue, _, err := AdmitLiveRunV1(queue, liveRunFixture("run-0000000000000001", true), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue, _, err = AdmitLiveRunV1(queue, liveRunFixture("run-0000000000000002", false), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue, _, err = AdmitControlMarkerV1(queue, ControlMarkerV1{ID: "control-0000000000000001", Operation: ControlOperationStopV1, GenerationReference: "g"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := queue.AppInvocations
+	steps := map[string]func(LiveRunQueueV1) (LiveRunQueueV1, error){
+		"remove run": func(queue LiveRunQueueV1) (LiveRunQueueV1, error) {
+			result, _, err := RemoveLiveRunV1(queue, "run-0000000000000001")
+			return result, err
+		},
+		"activate ready": func(queue LiveRunQueueV1) (LiveRunQueueV1, error) {
+			result, _, err := RemoveLiveRunV1(queue, "run-0000000000000001")
+			if err != nil {
+				return result, err
+			}
+			return ActivateReadyLiveRunV1(result, "run-0000000000000002")
+		},
+		"cancel waiting": func(queue LiveRunQueueV1) (LiveRunQueueV1, error) {
+			result, _, err := CancelWaitingLiveRunsV1(queue)
+			return result, err
+		},
+		"remove marker": func(queue LiveRunQueueV1) (LiveRunQueueV1, error) {
+			result, _, err := RemoveControlMarkerV1(queue, "control-0000000000000001")
+			return result, err
+		},
+	}
+	for name, step := range steps {
+		result, err := step(queue)
+		if err != nil || !reflect.DeepEqual(result.AppInvocations, owners) {
+			t.Fatalf("%s lost app owners: %#v, %v", name, result.AppInvocations, err)
+		}
+	}
+}

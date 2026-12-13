@@ -476,6 +476,9 @@ func runProviderInstallV1(
 	if err != nil {
 		return published, fmt.Errorf("host configuration succeeded but installation could not be marked ready: %w; rerun reploy install", err)
 	}
+	if pruneErr := pruneProviderInstallHistoryV1(destinationOperation); pruneErr != nil {
+		writeProviderBuildProgress(input.RunOptions.Progress, "%s", runHistoryMaintenanceWarningV1(pruneErr))
+	}
 	if input.Install.Start {
 		writeProviderBuildProgress(input.RunOptions.Progress, "starting installed service")
 		if plan.Backend == installBackendLinuxSystemd {
