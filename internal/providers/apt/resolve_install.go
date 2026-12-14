@@ -122,11 +122,18 @@ func (parser *ResolveInstallParserV1) consumeLine(line []byte) error {
 		current = detail[1:end]
 		detail = detail[end+2:]
 	}
-	detail = strings.TrimSuffix(detail, " []")
-	if len(detail) < 5 || detail[0] != '(' || detail[len(detail)-1] != ')' {
+	// Repository labels can contain "]) [". Only the final ')' ends the selection.
+	end := strings.LastIndexByte(detail, ')')
+	if end < 4 || detail[0] != '(' {
 		return fmt.Errorf("APT install transaction record for package %q is malformed", name)
 	}
-	selection := detail[1 : len(detail)-1]
+	if suffix := detail[end+1:]; suffix != "" {
+		marker, found := strings.CutPrefix(suffix, " [")
+		if !found || !validInstallMarkerV1(marker, parser.nativeArchitecture) {
+			return fmt.Errorf("APT install transaction record for package %q is malformed", name)
+		}
+	}
+	selection := detail[1:end]
 	architectureStart := strings.LastIndex(selection, " [")
 	if architectureStart < 0 || !strings.HasSuffix(selection, "]") {
 		return fmt.Errorf("APT install transaction record for package %q has no architecture", name)
@@ -144,6 +151,24 @@ func (parser *ResolveInstallParserV1) consumeLine(line []byte) error {
 		CurrentVersion: current, SelectedVersion: selected,
 	}
 	return parser.recordPackage(pkg)
+}
+
+// APT prints temporarily broken dependencies after the selection as " []"
+// or " [name:arch ... ]". These diagnostics never select packages.
+func validInstallMarkerV1(marker, nativeArchitecture string) bool {
+	list, ok := strings.CutSuffix(marker, "]")
+	if !ok {
+		return false
+	}
+	for list != "" {
+		token, rest, spaced := strings.Cut(list, " ")
+		name, arch, qualified := strings.Cut(token, ":")
+		if !spaced || !qualified || !debianPackageNameV1.MatchString(name) || arch != nativeArchitecture {
+			return false
+		}
+		list = rest
+	}
+	return true
 }
 
 func (parser *ResolveInstallParserV1) recordPackage(pkg ResolvePlanPackageV1) error {

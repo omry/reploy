@@ -143,6 +143,53 @@ func TestResolveInstallParserAcceptsOptionalEmptyMarkerAcrossChunks(t *testing.T
 	}
 }
 
+func TestResolveInstallParserAcceptsUbuntuDependencyMarkers(t *testing.T) {
+	parser, err := NewResolveInstallParserV1("amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Ubuntu 26.04 reports temporarily broken dependencies during upgrades.
+	// Only Inst records select packages, even if a marker names another package.
+	for _, chunk := range []string{
+		"Inst gcc-16-base [16-20260322-1ubuntu1] (16-20260322-1ubuntu1.1 Ubuntu:26.04/resolute-security [amd64]) [libstdc++6:amd",
+		"64 libgcc-s1:amd64 ]\nInst libstdc++6 [16-20260322-1ubuntu1] (16-20260322-1ubuntu1.1 Ubuntu:26.04/resolute-security [amd64]) [libgcc-s1:amd64 ]",
+	} {
+		if _, err := parser.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changes, err := parser.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ResolvePlanPackageV1{
+		{Name: "gcc-16-base", ResolverArchitecture: "amd64", CurrentVersion: "16-20260322-1ubuntu1", SelectedVersion: "16-20260322-1ubuntu1.1"},
+		{Name: "libstdc++6", ResolverArchitecture: "amd64", CurrentVersion: "16-20260322-1ubuntu1", SelectedVersion: "16-20260322-1ubuntu1.1"},
+	}
+	if !reflect.DeepEqual(changes, want) {
+		t.Fatalf("changes = %#v, want %#v", changes, want)
+	}
+}
+
+func TestResolveInstallParserKeepsMarkerDelimiterInReleaseLabel(t *testing.T) {
+	// Debian bookworm renders the repository's Label inside the selection.
+	const record = "Inst hello (2.10-3 Acme ]) [Team:13/stable [amd64])"
+	want := []ResolvePlanPackageV1{{Name: "hello", ResolverArchitecture: "amd64", SelectedVersion: "2.10-3"}}
+	for _, suffix := range []string{"", " []", " [libc6:amd64 ]"} {
+		parser, err := NewResolveInstallParserV1("amd64")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parser.Write([]byte(record + suffix + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		got, err := parser.Finish()
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("suffix %q: got %#v, %v, want %#v", suffix, got, err, want)
+		}
+	}
+}
+
 func TestResolveInstallParserRejectsMalformedTrailingMarkers(t *testing.T) {
 	tests := []string{
 		"Inst hello (2.10-3 Debian:13/stable [amd64]) [amd64]\n",
@@ -150,6 +197,14 @@ func TestResolveInstallParserRejectsMalformedTrailingMarkers(t *testing.T) {
 		"Inst hello (2.10-3 Debian:13/stable [amd64]) [ ]\n",
 		"Inst hello (2.10-3 Debian:13/stable [amd64])[]\n",
 		"Inst hello (2.10-3 Debian:13/stable [amd64]) [] extra\n",
+		"Inst hello (2.10-3 Debian:13/stable [amd64]) [libc6:amd64]\n",
+		"Inst hello (2.10-3 Debian:13/stable [amd64]) [libc6:amd64  ]\n",
+		"Inst hello (2.10-3 Debian:13/stable [amd64]) [libc6:arm64 ]\n",
+		"Inst hello (2.10-3 Debian:13/stable [amd64]) [bad/name:amd64 ]\n",
+		"Inst hello (2.10-3 Debian:13/stable [amd64]) [libc6:amd64 other ]\n",
+		"Inst hello (2.10-3 Debian:13/stable [amd64]) [libc6:amd64 ] []\n",
+		"Inst hello (2.10-3 Debian:13/stable [amd64]) [libc6:amd64 ] extra\n",
+		"Inst hello (2.10-3 Debian:13/stable [amd64]) [libc6:amd64 \n",
 	}
 	for _, input := range tests {
 		t.Run(input, func(t *testing.T) {

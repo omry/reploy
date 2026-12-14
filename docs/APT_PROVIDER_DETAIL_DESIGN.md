@@ -42,9 +42,12 @@ owns applications and their `os` and `python` package contributions; the
 internal `blueprint.Component` map is a derived provider projection while
 lower-level provider APIs migrate to first-class contribution identities.
 
-The APT install-record parser accepts one optional trailing empty ` []` marker.
-It continues to validate the package, version, and architecture fields.
-It rejects nonempty, repeated, and malformed markers.
+An APT `Inst` record may end with one empty marker (` []`) or one list of
+temporarily broken dependencies, such as ` [libstdc++6:amd64 libgcc-s1:amd64 ]`.
+Each list entry must be a Debian package name qualified by the resolver's
+native architecture and followed by one space. The parser rejects repeated
+or malformed markers. These diagnostics never select packages or change the
+package, version, and architecture checks on the install record.
 
 Known implementation discrepancies are tracked in [`BACKLOG.md`](BACKLOG.md).
 Bundle CLI help and diagnostics still expose obsolete component terminology.
