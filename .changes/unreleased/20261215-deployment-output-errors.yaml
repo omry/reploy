@@ -1,0 +1,2 @@
+kind: Fixed
+body: Report deployment state errors without panicking when preparing output for `reploy app --deployed-only`, `reploy info`, and the default deployment summary.

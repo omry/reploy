@@ -263,17 +263,17 @@ func runDockerDeploymentSummary(stdout io.Writer, stderr io.Writer) int {
 		return 1
 	}
 	summary := deploymentSummaryStateV1{AppID: document.Environment.ID, Installed: state.Deployment != nil}
-	stdout, stderr, err = dockerdeploy.DeploymentOutputWriters(dir, stdout, stderr)
+	wrappedStdout, wrappedStderr, err := dockerdeploy.DeploymentOutputWriters(dir, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "reploy error: %v\n", err)
 		return 1
 	}
 	result, err := dockerdeploy.AppCommandList(dockerdeploy.AppCommandListOptions{Dir: dir, DeployedOnly: summary.Installed})
 	if err != nil {
-		fmt.Fprintf(stderr, "reploy error: %v\n", err)
+		fmt.Fprintf(wrappedStderr, "reploy error: %v\n", err)
 		return 1
 	}
-	printDeploymentSummary(stdout, dir, summary, result.Commands)
+	printDeploymentSummary(wrappedStdout, dir, summary, result.Commands)
 	return 0
 }
 
@@ -665,17 +665,17 @@ func runDocker(args []string, stdout io.Writer, stderr io.Writer, globalOptions 
 			fmt.Fprintf(stderr, "reploy info error: %v\n", err)
 			return 1
 		}
-		stdout, stderr, err = dockerdeploy.DeploymentOutputWriters(options.Dir, stdout, stderr)
+		wrappedStdout, wrappedStderr, err := dockerdeploy.DeploymentOutputWriters(options.Dir, stdout, stderr)
 		if err != nil {
 			fmt.Fprintf(stderr, "reploy info error: %v\n", err)
 			return 1
 		}
 		info, err := dockerdeploy.Info(dockerdeploy.InfoOptions{Dir: options.Dir})
 		if err != nil {
-			fmt.Fprintf(stderr, "reploy info error: %v\n", err)
+			fmt.Fprintf(wrappedStderr, "reploy info error: %v\n", err)
 			return 1
 		}
-		fmt.Fprint(stdout, info)
+		fmt.Fprint(wrappedStdout, info)
 		return 0
 	case "up", "start", "restart", "down", "stop", "ps", "status", "logs":
 		return runDockerRuntime(args[0], args[1:], stdout, stderr, globalOptions)
@@ -1126,11 +1126,12 @@ func runDockerAppSummaryForOptions(options dockerAppSummaryOptions, stdout io.Wr
 		}
 	}
 	if options.Format != "json" {
-		stdout, stderr, err = dockerdeploy.DeploymentOutputWriters(options.Dir, stdout, stderr)
+		wrappedStdout, wrappedStderr, err := dockerdeploy.DeploymentOutputWriters(options.Dir, stdout, stderr)
 		if err != nil {
 			fmt.Fprintf(stderr, "reploy app error: %v\n", err)
 			return 1
 		}
+		stdout, stderr = wrappedStdout, wrappedStderr
 	}
 	result, err := dockerdeploy.AppCommandList(dockerdeploy.AppCommandListOptions{Dir: options.Dir, DeployedOnly: options.DeployedOnly})
 	if err != nil {
