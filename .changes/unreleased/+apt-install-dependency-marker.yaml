@@ -1,0 +1,2 @@
+kind: Fixed
+body: Fix APT resolution on Ubuntu 26.04 when a simulated upgrade lists temporarily broken dependencies.
