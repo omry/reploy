@@ -2144,6 +2144,23 @@ func TestAppShowsAppIDAndPackSubcommands(t *testing.T) {
 	}
 }
 
+func TestAppDeployedOnlyReportsInvalidState(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, dockerdeploy.StateFileName)
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(`{"schema":"invalid"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := runCLI("app", "--dir", dir, "--deployed-only")
+	want := fmt.Sprintf("reploy app error: deployment state schema %q is unsupported; expected %q\n", "invalid", deploy.StateSchemaV1)
+	if code != 1 || stdout != "" || stderr != want {
+		t.Fatalf("code/stdout/stderr = %d/%q/%q, want 1/empty/%q", code, stdout, stderr, want)
+	}
+}
+
 func TestAppCommandsDeployedOnlyJSON(t *testing.T) {
 	manifest := strings.Replace(
 		cliTestPackManifest(),
