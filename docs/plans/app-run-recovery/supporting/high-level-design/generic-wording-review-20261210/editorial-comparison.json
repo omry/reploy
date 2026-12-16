@@ -1,0 +1,8 @@
+{
+  "recorded_at_utc": "2026-12-10T14:40:49.747950+00:00",
+  "approved_preimage_sha256": "d422a99f975ffe51db76cb4259a3a140ba7af79f7d036958adbcf2a2f951f967",
+  "current_sha256": "22cf6cf78dbee9f68d07c621da54792eedd434f33a760c424c747fc85c0430bc",
+  "body_equal_except_named_workflow_to_generic_wording": true,
+  "other_changes": "status/approval-provenance paragraphs only",
+  "lifecycle_api_changes": false
+}

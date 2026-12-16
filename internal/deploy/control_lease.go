@@ -20,6 +20,15 @@ type QueueEntryLeaseV1 struct {
 	released bool
 }
 
+// QueueEntryLeaseStateV1 is a non-mutating lease observation.
+type QueueEntryLeaseStateV1 string
+
+const (
+	QueueEntryLeaseHeldV1     QueueEntryLeaseStateV1 = "held"
+	QueueEntryLeaseReleasedV1 QueueEntryLeaseStateV1 = "released"
+	QueueEntryLeaseMissingV1  QueueEntryLeaseStateV1 = "missing"
+)
+
 // ControlLeaseV1 is retained as the public lifecycle-operation name.
 type ControlLeaseV1 = QueueEntryLeaseV1
 
@@ -89,31 +98,14 @@ func (lock *OperationLock) RequireQueueEntryLeaseHeldV1(id string) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(directory, id+controlLeaseSuffixV1)
-	if err := requireControlLeasePathV1(path, false); err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("queue-entry lease %q is not held", id)
-		}
+	state, err := probeQueueEntryLeaseV1(directory, id)
+	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("open queue-entry lease for ownership check: %w", err)
+	if state != QueueEntryLeaseHeldV1 {
+		return fmt.Errorf("queue-entry lease %q is not held", id)
 	}
-	acquired, err := tryLockOperationFile(file)
-	if err != nil {
-		_ = file.Close()
-		return fmt.Errorf("inspect queue-entry lease ownership: %w", err)
-	}
-	if !acquired {
-		return file.Close()
-	}
-	unlockErr := unlockOperationFile(file)
-	closeErr := file.Close()
-	if err := errors.Join(unlockErr, closeErr); err != nil {
-		return fmt.Errorf("release unowned queue-entry lease check: %w", err)
-	}
-	return fmt.Errorf("queue-entry lease %q is not held", id)
+	return nil
 }
 
 func validateQueueEntryLeaseIDV1(id string) error {
@@ -169,41 +161,50 @@ func (lock *OperationLock) controlLeaseDirectoryLockedV1() (string, error) {
 	return filepath.Dir(lock.path), nil
 }
 
-// queueEntryLeaseAbandonedV1 returns true only when the entry's lease is absent
-// or its advisory lock can be acquired. It is called while the operation lock
-// is held, so a live owner cannot concurrently remove its entry and lease.
-func queueEntryLeaseAbandonedV1(directory string, id string) (bool, error) {
+// probeQueueEntryLeaseV1 observes an existing lease under the operation lock.
+// It may briefly lock and unlock the file but never creates or unlinks it.
+func probeQueueEntryLeaseV1(directory string, id string) (QueueEntryLeaseStateV1, error) {
 	path := filepath.Join(directory, id+controlLeaseSuffixV1)
 	if err := requireControlLeasePathV1(path, false); err != nil {
 		if os.IsNotExist(err) {
-			return true, nil
+			return QueueEntryLeaseMissingV1, nil
 		}
-		return false, err
+		return "", err
 	}
 	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if os.IsNotExist(err) {
+		return QueueEntryLeaseMissingV1, nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return true, nil
-		}
-		return false, fmt.Errorf("open control lease for recovery: %w", err)
+		return "", fmt.Errorf("open queue-entry lease for inspection: %w", err)
 	}
 	acquired, err := tryLockOperationFile(file)
-	if err != nil {
+	if err != nil || !acquired {
 		_ = file.Close()
-		return false, fmt.Errorf("inspect control lease ownership: %w", err)
+		if err != nil {
+			return "", fmt.Errorf("inspect queue-entry lease ownership: %w", err)
+		}
+		return QueueEntryLeaseHeldV1, nil
 	}
-	if !acquired {
-		_ = file.Close()
-		return false, nil
-	}
-	unclockErr := unlockOperationFile(file)
-	closeErr := file.Close()
-	removeErr := removeQueueEntryLeasePathV1(path)
 	if err := errors.Join(
-		wrapControlLeaseErrorV1("release recovered control lease", unclockErr),
-		wrapControlLeaseErrorV1("close recovered control lease", closeErr),
-		removeErr,
+		wrapControlLeaseErrorV1("release inspected queue-entry lease", unlockOperationFile(file)),
+		wrapControlLeaseErrorV1("close inspected queue-entry lease", file.Close()),
 	); err != nil {
+		return "", err
+	}
+	return QueueEntryLeaseReleasedV1, nil
+}
+
+// queueEntryLeaseAbandonedV1 returns true only when the entry's lease is absent
+// or its advisory lock can be acquired, and then removes the lease file. It is
+// called while the operation lock is held, so a live owner cannot concurrently
+// remove its entry and lease.
+func queueEntryLeaseAbandonedV1(directory string, id string) (bool, error) {
+	state, err := probeQueueEntryLeaseV1(directory, id)
+	if err != nil || state == QueueEntryLeaseHeldV1 {
+		return false, err
+	}
+	if err := removeQueueEntryLeasePathV1(filepath.Join(directory, id+controlLeaseSuffixV1)); err != nil {
 		return false, err
 	}
 	return true, nil

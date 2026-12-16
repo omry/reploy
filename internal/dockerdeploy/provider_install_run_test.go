@@ -1266,3 +1266,80 @@ func providerInstallAdmissionTestBackend(backend providerInstallRunBackend, orde
 	}
 	return backend
 }
+
+func TestRunProviderInstallV1PrunesDestinationHistoryAfterReadyAndWarnsOnFailure(t *testing.T) {
+	for _, pruneErr := range []error{nil, errors.New("injected prune failure")} {
+		t.Run(fmt.Sprint(pruneErr), func(t *testing.T) {
+			sourceDir := t.TempDir()
+			destinationDir := t.TempDir()
+			want, build := providerInstallRunBuildFixture(t, sourceDir)
+			sourceHistory := writeStageRunHistoryV1(t, sourceDir, 2)
+			order := []string{}
+			original := pruneProviderInstallHistoryV1
+			t.Cleanup(func() { pruneProviderInstallHistoryV1 = original })
+			pruneProviderInstallHistoryV1 = func(operation *deploy.OperationLock) error {
+				order = append(order, "prune")
+				if filepath.Dir(filepath.Dir(operation.Path())) != destinationDir {
+					t.Fatalf("pruned history under %s", operation.Path())
+				}
+				if err := original(operation); err != nil {
+					return err
+				}
+				return pruneErr
+			}
+			backend := providerInstallRunBackend{
+				acquire:  deploy.AcquireOperationLock,
+				release:  func(lock *deploy.OperationLock) error { return lock.Unlock() },
+				newStore: providerstore.NewStore,
+				buildSource: func(context.Context, LockedProviderBuildRunInputV1) (LockedProviderBuildExecutionResultV1, error) {
+					return build, nil
+				},
+				prepareAccount: providerInstallRunPrepareAccountFixture,
+				newReferences: func(string, string) (EnvironmentImageReferences, error) {
+					return fixedPublicationReferences(t, destinationDir, 0x86), nil
+				},
+				planInstallation: func(_ context.Context, input providerInstallPlanningV1) (providerInstallationPlanV1, error) {
+					return providerInstallRunPlanFixture(destinationDir, input.References), nil
+				},
+				inspectHostTools: func(context.Context, installBackend) (providerInstallHostToolsV1, error) {
+					return providerInstallHostToolsV1{DockerPath: "/usr/bin/docker", SystemctlPath: "/usr/bin/systemctl"}, nil
+				},
+				prepareDestination: func(context.Context, lockedProviderInstallV1) (preparedProviderInstallFilesV1, error) {
+					return preparedProviderInstallFilesV1{Files: []preparedProviderInstallFileV1{}}, nil
+				},
+				publish: func(_ context.Context, _ *deploy.OperationLock, _ *deploy.OperationLock, _ providerstore.Store, _ providerstore.Store, input InstalledBuildPublicationInputV1) (deploy.StateV1, error) {
+					order = append(order, "publish")
+					published := want
+					deployment := *want.Deployment
+					published.Deployment = &deployment
+					published.Deployment.Installation = input.Installation
+					return published, nil
+				},
+				publishFiles:        func(preparedProviderInstallFilesV1) error { return nil },
+				activateDestination: func(context.Context, lockedProviderInstallV1, deploy.StateV1) error { return nil },
+				markReady: func(*deploy.OperationLock, deploy.InstallationStateV1) (deploy.StateV1, bool, error) {
+					order = append(order, "mark-ready")
+					return want, true, nil
+				},
+				startDestination: func(context.Context, lockedProviderInstallV1, deploy.StateV1) error { return nil },
+			}
+			var progress bytes.Buffer
+			result, err := runProviderInstallV1(t.Context(), providerInstallRunInputV1{
+				SourceDeploymentDir: sourceDir, DestinationDeploymentDir: destinationDir,
+				RunOptions: RunOptions{Progress: &progress},
+			}, providerInstallAdmissionTestBackend(backend, nil))
+			if err != nil || result.Deployment == nil || result.Deployment.Installation.Status != deploy.InstallationStatusReady {
+				t.Fatalf("install = %#v, %v", result.Deployment, err)
+			}
+			if !reflect.DeepEqual(order, []string{"publish", "mark-ready", "prune"}) {
+				t.Fatalf("order = %v", order)
+			}
+			if warned := strings.Contains(progress.String(), "warning: run history maintenance deferred"); warned != (pruneErr != nil) {
+				t.Fatalf("progress = %q", progress.String())
+			}
+			if after, _ := os.ReadFile(filepath.Join(sourceDir, ".reploy", "run-history.json")); !bytes.Equal(after, sourceHistory) {
+				t.Fatal("install pruned the source history")
+			}
+		})
+	}
+}
