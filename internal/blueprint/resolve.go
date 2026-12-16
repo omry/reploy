@@ -3,7 +3,9 @@ package blueprint
 import (
 	"fmt"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,7 +45,15 @@ func Resolve(source Syntax) (Document, error) {
 	if err != nil {
 		return Document{}, err
 	}
+	// The generic walker would name the settings field "-" (its yaml tag), so
+	// settings variables are expanded separately under their real path.
+	settingsSource := source.Environment.Settings
+	source.Environment.Settings = nil
 	source, err = resolveSyntaxVariables(source, variables)
+	if err != nil {
+		return Document{}, err
+	}
+	source.Environment.Settings, err = resolveSettingsSyntaxVariables(settingsSource, variables)
 	if err != nil {
 		return Document{}, err
 	}
@@ -71,6 +81,10 @@ func Resolve(source Syntax) (Document, error) {
 	if err != nil {
 		return Document{}, err
 	}
+	settings, err := resolveEnvironmentSettings(source.Environment.Settings)
+	if err != nil {
+		return Document{}, err
+	}
 
 	document := Document{
 		Blueprint: Metadata{
@@ -91,6 +105,7 @@ func Resolve(source Syntax) (Document, error) {
 			Install:         resolveInstallSyntax(source.Environment.Install, variables),
 			Mounts:          map[string]EnvironmentMount{},
 			Commands:        map[string]Command{},
+			Settings:        settings,
 		},
 		Docker: Docker{
 			Mounts: map[string]DockerMount{},
@@ -909,4 +924,75 @@ func sortedCommandNames(commands map[string]Command) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// runHistoryMaxAgeSyntax is one or more unsigned integer-unit terms, using each
+// of d, h, m and s at most once in that order.
+var runHistoryMaxAgeSyntax = regexp.MustCompile(`^(?:([0-9]+)d)?(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?$`)
+
+// RunHistoryMaxAgeHelp describes the accepted max_age grammar with examples.
+const RunHistoryMaxAgeHelp = "one or more whole-number terms using units d, h, m and s, each at most once in that order, for example 30d or 1d12h; the total must be positive and at most 3650d"
+
+// resolveSettingsSyntaxVariables expands global variables in max_age, the only
+// string-valued setting, and returns a copy.
+func resolveSettingsSyntaxVariables(source *EnvironmentSettingsSyntax, variables map[string]any) (*EnvironmentSettingsSyntax, error) {
+	if source == nil || source.RunHistory == nil || source.RunHistory.MaxAge == nil {
+		return source, nil
+	}
+	maxAge, err := resolveGlobalVariableString(*source.RunHistory.MaxAge, variables)
+	if err != nil {
+		return nil, fmt.Errorf("blueprint.environment.settings.run_history.max_age: %w", err)
+	}
+	history := *source.RunHistory
+	history.MaxAge = &maxAge
+	return &EnvironmentSettingsSyntax{RunHistory: &history}, nil
+}
+
+func resolveEnvironmentSettings(source *EnvironmentSettingsSyntax) (*EnvironmentSettings, error) {
+	if source == nil || source.RunHistory == nil {
+		return nil, nil
+	}
+	history := RunHistorySettings{Limit: DefaultRunHistoryLimit}
+	if source.RunHistory.Limit != nil {
+		history.Limit = *source.RunHistory.Limit
+	}
+	if source.RunHistory.MaxAge != nil {
+		seconds, err := ParseRunHistoryMaxAge(*source.RunHistory.MaxAge)
+		if err != nil {
+			return nil, err
+		}
+		history.MaxAgeSeconds = seconds
+	}
+	return canonicalEnvironmentSettings(&EnvironmentSettings{RunHistory: &history})
+}
+
+// ParseRunHistoryMaxAge parses a run_history.max_age duration into whole
+// seconds. It rejects signs, fractions, calendar units, repeated or
+// out-of-order units, a zero total and totals above 3650d.
+func ParseRunHistoryMaxAge(value string) (int64, error) {
+	invalid := fmt.Errorf("environment.settings.run_history.max_age %q is invalid: use %s", value, RunHistoryMaxAgeHelp)
+	match := runHistoryMaxAgeSyntax.FindStringSubmatch(value)
+	if value == "" || match == nil {
+		return 0, invalid
+	}
+	units := [...]int64{24 * 60 * 60, 60 * 60, 60, 1}
+	var total int64
+	for index, unit := range units {
+		digits := match[index+1]
+		if digits == "" {
+			continue
+		}
+		count, err := strconv.ParseInt(digits, 10, 64)
+		if err != nil || count > MaxRunHistoryAgeSeconds/unit {
+			return 0, invalid
+		}
+		total += count * unit
+		if total > MaxRunHistoryAgeSeconds {
+			return 0, invalid
+		}
+	}
+	if total <= 0 {
+		return 0, invalid
+	}
+	return total, nil
 }
