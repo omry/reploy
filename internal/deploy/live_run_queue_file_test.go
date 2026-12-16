@@ -1036,3 +1036,53 @@ func TestModernAppRunsRefuseLegacyContainerAuthority(t *testing.T) {
 		t.Fatalf("refused legacy authority changed queue: %#v, %v", after, err)
 	}
 }
+
+func TestRecoverLiveRunQueueV1KeepsModernOwnerAfterOwnerDiesAfterCreate(t *testing.T) {
+	dir, lock := appRunTestLockV1(t)
+	owner := appOwnerFixtureV1(t, "run-0000000000000001")
+	lease, err := lock.AcquireLiveRunLeaseV1(owner.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lock.AdmitAppInvocationV1(owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lock.AdmitLiveRunV1(liveRunFixture(owner.RunID, false), false); err != nil {
+		t.Fatal(err)
+	}
+	created := createdAppOwnerFixtureV1(t, owner.RunID)
+	creating := created
+	creating.Phase, creating.ContainerID = AppRunPhaseCreatingV1, ""
+	for _, next := range []AppInvocationV1{creating, created} {
+		if _, err := lock.RecordAppInvocationV1(next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := lease.abandonForTest(); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := lock.RecoverLiveRunQueueV1()
+	if err != nil || len(recovery.Removed) != 1 || recovery.Removed[0].Reason != LiveRunRecoveryAbandonedOwnerV1 {
+		t.Fatalf("recovery = %#v, %v", recovery, err)
+	}
+	snapshot, err := lock.ReadAppRunSnapshotV1()
+	if err != nil || len(snapshot.Queue.Runs) != 0 || len(snapshot.Queue.Cleanup) != 0 ||
+		!reflect.DeepEqual(snapshot.Queue.AppInvocations, []AppInvocationV1{created}) ||
+		snapshot.Leases[owner.RunID] != QueueEntryLeaseReleasedV1 {
+		t.Fatalf("snapshot after owner death = %#v, %v", snapshot, err)
+	}
+	settled := settledAppOwnerFixtureV1(t, owner.RunID)
+	settled.ReasonCodes = []string{"client-lease-lost"}
+	if _, err := lock.RecordAppInvocationV1(settled); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := lock.SettleAppInvocationV1(owner.RunID); err != nil || !ok {
+		t.Fatalf("settle recovered owner = %t, %v", ok, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".reploy", owner.RunID+controlLeaseSuffixV1)); !os.IsNotExist(err) {
+		t.Fatalf("retired owner's lease remains: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".reploy", liveRunQueueFilenameV1)); !os.IsNotExist(err) {
+		t.Fatalf("empty queue remains: %v", err)
+	}
+}

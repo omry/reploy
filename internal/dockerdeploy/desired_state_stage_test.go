@@ -1,9 +1,11 @@
 package dockerdeploy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/omry/reploy/internal/blueprint"
+	"github.com/omry/reploy/internal/canonical"
 	"github.com/omry/reploy/internal/deploy"
 	"github.com/omry/reploy/internal/providers/registry"
 )
@@ -440,5 +443,134 @@ func TestStopLegacyStagedWorkloadForRecoveryHandlesMissingRuntimeInputs(t *testi
 	}
 	if calls != 1 {
 		t.Fatalf("project removal calls = %d", calls)
+	}
+}
+
+// writeStageRunHistoryV1 seeds terminal history records at hourly times.
+func writeStageRunHistoryV1(t *testing.T, dir string, count int) []byte {
+	t.Helper()
+	boot, err := deploy.CurrentBootSessionIDV1()
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := deploy.NewRunHistoryV1()
+	for index := range count {
+		at := time.Date(2026, 1, 1, index, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		history.EffectiveNow = at
+		history.Records = append(history.Records, deploy.RunHistoryRecordV1{SettledAt: at, Run: deploy.AppInvocationV1{
+			RunID: fmt.Sprintf("run-%016x", index+1), CommandName: "export", Environment: "demo",
+			GenerationReference: "g", BuildIdentity: "sha256:" + strings.Repeat("a", 64), BootSession: boot,
+			Phase: deploy.AppRunPhaseCanceledV1, Started: deploy.AppRunStartedNoV1, TerminalCause: deploy.AppRunCauseCanceledV1,
+			CleanupState: deploy.AppRunCleanupNotNeededV1,
+		}})
+	}
+	content, err := canonical.Marshal(history)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deploy.DecodeRunHistoryV1(content); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ".reploy", "run-history.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return content
+}
+
+func TestStageDesiredStateV1PrunesOnlyItsOwnHistoryAfterCommit(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	writeStageRunHistoryV1(t, dir, 3)
+	otherHistory := writeStageRunHistoryV1(t, other, 3)
+	document := targetPlatformDocument(t, "linux/amd64")
+	document.Environment.Settings = &blueprint.EnvironmentSettings{RunHistory: &blueprint.RunHistorySettings{Limit: 1}}
+	if _, err := StageDesiredStateV1(t.Context(), DesiredStateStageInputV1{DeploymentDir: dir, Document: document, Create: true}); err != nil {
+		t.Fatal(err)
+	}
+	requireStageHistoryPrunedV1(t, dir)
+	if after, _ := os.ReadFile(filepath.Join(other, ".reploy", "run-history.json")); !bytes.Equal(after, otherHistory) {
+		t.Fatal("stage pruned another deployment's history")
+	}
+}
+
+func requireStageHistoryPrunedV1(t *testing.T, dir string) {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(dir, ".reploy", "run-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := deploy.DecodeRunHistoryV1(content)
+	if err != nil || len(history.Records) != 1 || history.Records[0].Run.RunID != "run-0000000000000003" || history.EvictedCount != "2" {
+		t.Fatalf("staged history = %#v, %v", history, err)
+	}
+}
+
+func TestStageDesiredStateV1PrunesInitialOverridesAndUnchangedSettings(t *testing.T) {
+	dir := t.TempDir()
+	doc := targetPlatformDocument(t, "linux/amd64")
+	doc.Environment.ID = "demo"
+	doc.Environment.Settings = &blueprint.EnvironmentSettings{RunHistory: &blueprint.RunHistorySettings{Limit: 1}}
+	input := DesiredStateStageInputV1{DeploymentDir: dir, Document: doc, Create: true, BlueprintSource: "environment: demo",
+		InitialOverrides: &deploy.PackageOverridesV1{Environment: deploy.PackageOverridesEnvironmentV1{ID: "demo", PackageOverrides: map[string]map[string]deploy.PackageOverrideChoiceV1{}}}}
+	for _, changed := range []bool{true, false} {
+		writeStageRunHistoryV1(t, dir, 3)
+		result, err := StageDesiredStateV1(t.Context(), input)
+		if err != nil || result.Changed != changed || result.HistoryPruneError != nil {
+			t.Fatalf("stage changed=%v, maintenance=%v, err=%v", result.Changed, result.HistoryPruneError, err)
+		}
+		competitor, err := deploy.AcquireOperationLock(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireStageHistoryPrunedV1(t, dir)
+		if err := competitor.Unlock(); err != nil {
+			t.Fatal(err)
+		}
+		input.Create, input.InitialOverrides = false, nil
+	}
+}
+
+func TestStageDesiredStateV1HistoryWarningAfterSuccessfulPublicationOnly(t *testing.T) {
+	dir := t.TempDir()
+	writeStageRunHistoryV1(t, dir, 1)
+	path := filepath.Join(dir, ".reploy", "run-history.json")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var warnings bytes.Buffer
+	backend := defaultDesiredStateStageBackendV1()
+	backend.warnings = &warnings
+	input := DesiredStateStageInputV1{DeploymentDir: dir, Document: targetPlatformDocument(t, "linux/amd64"), Create: true}
+	result, err := stageDesiredStateV1(t.Context(), input, backend)
+	if err != nil || !result.Changed || result.HistoryPruneError == nil || !strings.HasPrefix(warnings.String(), "warning: run history maintenance deferred") {
+		t.Fatalf("stage changed=%v, err=%v, warning=%q", result.Changed, err, warnings.String())
+	}
+	warnings.Reset()
+	if _, err := stageDesiredStateV1(t.Context(), input, backend); !errors.Is(err, deploy.ErrDesiredStateAlreadyExists) || warnings.Len() != 0 {
+		t.Fatalf("refused create: err=%v, warning=%q", err, warnings.String())
+	}
+	writeErr := errors.New("state commit failed")
+	backend.setState = func(context.Context, string, blueprint.Document, blueprint.Platform, string, bool, *deploy.PackageOverridesV1) (deploy.DesiredStateUpdateResult, error) {
+		return deploy.DesiredStateUpdateResult{}, writeErr
+	}
+	if _, err := stageDesiredStateV1(t.Context(), input, backend); !errors.Is(err, writeErr) || warnings.Len() != 0 {
+		t.Fatalf("failed commit: err=%v, warning=%q", err, warnings.String())
+	}
+	if content, err := os.ReadFile(path); err != nil || string(content) != "{" {
+		t.Fatalf("corrupt history changed: %q, %v", content, err)
+	}
+}
+
+func TestRunHistoryMaintenanceWarningV1UnconfirmedWrite(t *testing.T) {
+	for _, outcome := range []error{deploy.ErrRunHistoryPrunePublishedV1, deploy.ErrRunHistoryPruneUnknownV1} {
+		var warnings bytes.Buffer
+		warnRunHistoryMaintenanceV1(&warnings, fmt.Errorf("%w: %s", outcome, strings.Repeat("x", 900)))
+		got := warnings.String()
+		if !strings.HasPrefix(got, "warning: "+outcome.Error()) || strings.Contains(got, "previous history is retained") || len(got) > 530 {
+			t.Fatalf("unconfirmed update warning = %q", got)
+		}
 	}
 }

@@ -9,6 +9,10 @@ import (
 	"github.com/omry/reploy/internal/providerstore"
 )
 
+// pruneProviderInstallHistoryV1 applies installed retention settings to the
+// destination history only, under the held destination operation lock.
+var pruneProviderInstallHistoryV1 = (*deploy.OperationLock).PruneRunHistoryV1
+
 func newProviderInstallRunBackendV1() providerInstallRunBackend {
 	return providerInstallRunBackend{
 		acquire:              deploy.AcquireOperationLock,

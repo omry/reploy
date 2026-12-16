@@ -1266,3 +1266,125 @@ func providerInstallAdmissionTestBackend(backend providerInstallRunBackend, orde
 	}
 	return backend
 }
+
+func TestRunProviderInstallV1PrunesDestinationHistoryAfterReadyAndWarnsOnFailure(t *testing.T) {
+	for _, mode := range []string{"success", "result warning", "progress fallback", "startup failure"} {
+		t.Run(mode, func(t *testing.T) {
+			var details *ProviderInstallResultV1
+			if mode != "progress fallback" {
+				details = new(ProviderInstallResultV1)
+			}
+			startupErr := errors.New("injected startup failure")
+			var destinationHistory []byte
+			sourceDir := t.TempDir()
+			destinationDir := t.TempDir()
+			want, build := providerInstallRunBuildFixture(t, sourceDir)
+			sourceHistory := writeStageRunHistoryV1(t, sourceDir, 2)
+			order := []string{}
+			original := pruneProviderInstallHistoryV1
+			t.Cleanup(func() { pruneProviderInstallHistoryV1 = original })
+			pruneProviderInstallHistoryV1 = func(operation *deploy.OperationLock) error {
+				order = append(order, "prune")
+				if filepath.Dir(filepath.Dir(operation.Path())) != destinationDir {
+					t.Fatalf("pruned history under %s", operation.Path())
+				}
+				if err := operation.RequireHeld(); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "success" {
+					return errors.New("injected prune failure")
+				}
+				return original(operation)
+			}
+			backend := providerInstallRunBackend{
+				acquire:  deploy.AcquireOperationLock,
+				release:  func(lock *deploy.OperationLock) error { return lock.Unlock() },
+				newStore: providerstore.NewStore,
+				buildSource: func(context.Context, LockedProviderBuildRunInputV1) (LockedProviderBuildExecutionResultV1, error) {
+					return build, nil
+				},
+				prepareAccount: providerInstallRunPrepareAccountFixture,
+				newReferences: func(string, string) (EnvironmentImageReferences, error) {
+					return fixedPublicationReferences(t, destinationDir, 0x86), nil
+				},
+				planInstallation: func(_ context.Context, input providerInstallPlanningV1) (providerInstallationPlanV1, error) {
+					return providerInstallRunPlanFixture(destinationDir, input.References), nil
+				},
+				inspectHostTools: func(context.Context, installBackend) (providerInstallHostToolsV1, error) {
+					return providerInstallHostToolsV1{DockerPath: "/usr/bin/docker", SystemctlPath: "/usr/bin/systemctl"}, nil
+				},
+				prepareDestination: func(context.Context, lockedProviderInstallV1) (preparedProviderInstallFilesV1, error) {
+					return preparedProviderInstallFilesV1{Files: []preparedProviderInstallFileV1{}}, nil
+				},
+				publish: func(_ context.Context, _ *deploy.OperationLock, _ *deploy.OperationLock, _ providerstore.Store, _ providerstore.Store, input InstalledBuildPublicationInputV1) (deploy.StateV1, error) {
+					order = append(order, "publish")
+					published := want
+					deployment := *want.Deployment
+					published.Deployment = &deployment
+					published.Deployment.Installation = input.Installation
+					return published, nil
+				},
+				publishFiles:        func(preparedProviderInstallFilesV1) error { return nil },
+				activateDestination: func(context.Context, lockedProviderInstallV1, deploy.StateV1) error { return nil },
+				markReady: func(*deploy.OperationLock, deploy.InstallationStateV1) (deploy.StateV1, bool, error) {
+					order = append(order, "mark-ready")
+					destinationHistory = writeStageRunHistoryV1(t, destinationDir, blueprint.DefaultRunHistoryLimit+1)
+					return want, true, nil
+				},
+				startDestination: func(context.Context, lockedProviderInstallV1, deploy.StateV1) error {
+					if mode == "startup failure" {
+						return startupErr
+					}
+					return nil
+				},
+			}
+			var progress bytes.Buffer
+			result, err := runProviderInstallV1(t.Context(), providerInstallRunInputV1{
+				SourceDeploymentDir: sourceDir, DestinationDeploymentDir: destinationDir,
+				Install:    providerInstallOptionsV1{Start: mode == "startup failure"},
+				RunOptions: RunOptions{Progress: &progress}, result: details,
+			}, providerInstallAdmissionTestBackend(backend, nil))
+			if mode == "startup failure" {
+				if !errors.Is(err, startupErr) || result.Deployment == nil || result.Deployment.Installation.Status != deploy.InstallationStatusReady {
+					t.Fatalf("failed install = %#v, %v", result.Deployment, err)
+				}
+				if got := strings.Count(err.Error(), "run history maintenance deferred"); got != 1 {
+					t.Fatalf("failure diagnostic has %d history warnings: %v", got, err)
+				}
+			} else if err != nil || result.Deployment == nil || result.Deployment.Installation.Status != deploy.InstallationStatusReady {
+				t.Fatalf("install = %#v, %v", result.Deployment, err)
+			}
+			if !reflect.DeepEqual(order, []string{"publish", "mark-ready", "prune"}) {
+				t.Fatalf("order = %v", order)
+			}
+			if warned := strings.Contains(progress.String(), "warning: run history maintenance deferred"); warned != (mode == "progress fallback") {
+				t.Fatalf("progress = %q", progress.String())
+			}
+			if details != nil {
+				warnings := strings.Join(details.Warnings, "\n")
+				want := 0
+				if mode == "result warning" || mode == "startup failure" {
+					want = 1
+				}
+				if strings.Contains(warnings, "warning: run history") || strings.Count(warnings, "run history maintenance deferred") != want {
+					t.Fatalf("install warnings = %q", warnings)
+				}
+			}
+			after, err := os.ReadFile(filepath.Join(destinationDir, ".reploy", "run-history.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "success" {
+				history, err := deploy.DecodeRunHistoryV1(after)
+				if err != nil || len(history.Records) != blueprint.DefaultRunHistoryLimit || history.EvictedCount != "1" {
+					t.Fatalf("destination prune: %d records, evicted %s, %v", len(history.Records), history.EvictedCount, err)
+				}
+			} else if !bytes.Equal(after, destinationHistory) {
+				t.Fatal("failed prune changed destination history")
+			}
+			if after, _ := os.ReadFile(filepath.Join(sourceDir, ".reploy", "run-history.json")); !bytes.Equal(after, sourceHistory) {
+				t.Fatal("install pruned the source history")
+			}
+		})
+	}
+}
