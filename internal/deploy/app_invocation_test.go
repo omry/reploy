@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -246,6 +247,167 @@ func TestMergeAppInvocationV1PreservesIntentTerminalCause(t *testing.T) {
 	}
 }
 
+func TestAllocateAppRunIDV1ChecksRetainedRecordsAndRefusesExhaustion(t *testing.T) {
+	dir, lock := appRunTestLockV1(t)
+	queue := NewLiveRunQueueV1()
+	queue.Runs = []LiveRunV1{{ID: "run-0000000000000001", Kind: LiveRunKindShellV1, Name: "shell", GenerationReference: "g", Status: LiveRunStatusActiveV1}}
+	queue.Cleanup = []LiveRunContainerCleanupV1{{Container: "c", RunID: "run-0000000000000002", Kind: LiveRunKindAppV1, Name: "app", Reason: LiveRunRecoveryLegacyEntryV1}}
+	queue.ControlledSessions = []ControlledSessionOwnershipV1{controlledSessionOwnershipFixtureV1(dir, "run-0000000000000003", "g")}
+	queue.ControlledSessions[0].BootSession = appOwnerFixtureV1(t, "run-0000000000000004").BootSession
+	queue.AppInvocations = []AppInvocationV1{appOwnerFixtureV1(t, "run-0000000000000004")}
+	if err := lock.CommitLiveRunQueueV1(queue); err != nil {
+		t.Fatal(err)
+	}
+	writeRunHistoryFixtureV1(t, dir, runHistoryRecordFixtureV1(t, "run-0000000000000005", "2026-01-01T00:00:00Z"))
+	ids := func(values ...byte) *bytes.Reader {
+		var random []byte
+		for _, value := range values {
+			random = append(random, 0, 0, 0, 0, 0, 0, 0, value)
+		}
+		return bytes.NewReader(random)
+	}
+	original := appRunIDRandomV1
+	t.Cleanup(func() { appRunIDRandomV1 = original })
+	appRunIDRandomV1 = ids(1, 2, 3, 4, 5, 1, 2, 9)
+	if id, err := lock.AllocateAppRunIDV1(); err != nil || id != "run-0000000000000009" {
+		t.Fatalf("allocated %q, %v", id, err)
+	}
+	appRunIDRandomV1 = ids(1, 2, 3, 4, 5, 1, 2, 3, 9)
+	if id, err := lock.AllocateAppRunIDV1(); err == nil {
+		t.Fatalf("ninth attempt allocated %q", id)
+	}
+}
+
+func TestAdmitAppInvocationV1RequiresLeaseAndCapsProtectedOwners(t *testing.T) {
+	dir, lock := appRunTestLockV1(t)
+	owner := appOwnerFixtureV1(t, "run-0000000000000001")
+	if _, err := lock.AdmitAppInvocationV1(owner); err == nil {
+		t.Fatal("admitted without a held lease")
+	}
+	lease, err := lock.AcquireLiveRunLeaseV1(owner.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	owner.Phase, owner.ExitCode = AppRunPhaseRunningV1, "3"
+	admitted, err := lock.AdmitAppInvocationV1(owner)
+	if err != nil || admitted.Phase != AppRunPhaseAdmittingV1 || admitted.ExitCode != "" {
+		t.Fatalf("admitted = %#v, %v", admitted, err)
+	}
+	if _, err := lock.AdmitAppInvocationV1(owner); err == nil {
+		t.Fatal("duplicate admission accepted")
+	}
+	earlier := appOwnerFixtureV1(t, "run-0000000000000000")
+	earlierLease, err := lock.AcquireLiveRunLeaseV1(earlier.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer earlierLease.Release()
+	if _, err := lock.AdmitAppInvocationV1(earlier); err != nil {
+		t.Fatal(err)
+	}
+	if queue, _, err := lock.ReadLiveRunQueueV1(); err != nil || len(queue.AppInvocations) != 2 || queue.AppInvocations[0].RunID != earlier.RunID {
+		t.Fatalf("sorted admission = %#v, %v", queue.AppInvocations, err)
+	}
+	owners := make([]AppInvocationV1, 0, maxAppInvocationsV1)
+	for index := range maxAppInvocationsV1 {
+		protected := appOwnerFixtureV1(t, fmt.Sprintf("run-1%015x", index))
+		protected.Phase = []string{AppRunPhaseAdmittingV1, AppRunPhaseWaitingV1}[index%2]
+		if index%4 == 2 {
+			protected = createdAppOwnerFixtureV1(t, protected.RunID)
+			protected.Phase, protected.Started, protected.CleanupState = AppRunPhaseExitedV1, AppRunStartedYesV1, AppRunCleanupFailedV1
+		}
+		owners = append(owners, protected)
+	}
+	full := commitAppOwnersV1(t, lock, owners...)
+	before, _ := os.ReadFile(filepath.Join(dir, ".reploy", liveRunQueueFilenameV1))
+	next := appOwnerFixtureV1(t, "run-0000000000000002")
+	nextLease, err := lock.AcquireLiveRunLeaseV1(next.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nextLease.Release()
+	if _, err := lock.AdmitAppInvocationV1(next); err == nil || !strings.Contains(err.Error(), "256") {
+		t.Fatalf("capacity admission = %v", err)
+	}
+	after, _ := os.ReadFile(filepath.Join(dir, ".reploy", liveRunQueueFilenameV1))
+	if !bytes.Equal(before, after) || len(full.AppInvocations) != maxAppInvocationsV1 {
+		t.Fatal("refused admission changed protected ownership")
+	}
+	full.AppInvocations = append(full.AppInvocations, next)
+	if err := ValidateLiveRunQueueV1(full); err == nil {
+		t.Fatal("queue accepted more than 256 owners")
+	}
+}
+
+func TestRecordAppInvocationV1NeverRecreatesRetiredOwner(t *testing.T) {
+	_, lock := appRunTestLockV1(t)
+	owner := createdAppOwnerFixtureV1(t, "run-0000000000000001")
+	owner.Phase = AppRunPhaseCreatingV1
+	owner.ContainerID = ""
+	commitAppOwnersV1(t, lock, owner)
+	created := createdAppOwnerFixtureV1(t, owner.RunID)
+	if merged, err := lock.RecordAppInvocationV1(created); err != nil || merged.ContainerID != created.ContainerID {
+		t.Fatalf("record = %#v, %v", merged, err)
+	}
+	if _, err := lock.RecordAppInvocationV1(created); err != nil {
+		t.Fatalf("idempotent record = %v", err)
+	}
+	if _, err := lock.RecordAppInvocationV1(appOwnerFixtureV1(t, "run-0000000000000002")); err == nil {
+		t.Fatal("recorded an owner that was never admitted")
+	}
+	if err := lock.CommitLiveRunQueueV1(NewLiveRunQueueV1()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lock.RecordAppInvocationV1(created); err == nil {
+		t.Fatal("stale client recreated a retired owner")
+	}
+}
+
+func TestReadAppRunSnapshotV1ObservesWithoutMutation(t *testing.T) {
+	dir, lock := appRunTestLockV1(t)
+	held, released, missing := "run-0000000000000001", "run-0000000000000002", "run-0000000000000003"
+	heldLease, err := lock.AcquireLiveRunLeaseV1(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer heldLease.Release()
+	releasedLease, err := lock.AcquireLiveRunLeaseV1(released)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := releasedLease.abandonForTest(); err != nil {
+		t.Fatal(err)
+	}
+	queue := NewLiveRunQueueV1()
+	queue.Runs = []LiveRunV1{liveRunFixture(held, false)}
+	queue.Runs[0].Status = LiveRunStatusActiveV1
+	queue.AppInvocations = []AppInvocationV1{appOwnerFixtureV1(t, held), appOwnerFixtureV1(t, released), appOwnerFixtureV1(t, missing)}
+	if err := lock.CommitLiveRunQueueV1(queue); err != nil {
+		t.Fatal(err)
+	}
+	writeRunHistoryFixtureV1(t, dir, runHistoryRecordFixtureV1(t, "run-0000000000000009", "2026-01-01T00:00:00Z"))
+	if err := lock.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	before := deploymentStateDigestV1(t, dir)
+	reader, err := AcquireExistingOperationLock(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := reader.ReadAppRunSnapshotV1()
+	if unlockErr := reader.Unlock(); err != nil || unlockErr != nil {
+		t.Fatal(errors.Join(err, unlockErr))
+	}
+	want := map[string]QueueEntryLeaseStateV1{held: QueueEntryLeaseHeldV1, released: QueueEntryLeaseReleasedV1, missing: QueueEntryLeaseMissingV1}
+	if !reflect.DeepEqual(snapshot.Leases, want) || !reflect.DeepEqual(snapshot.Queue, queue) || len(snapshot.History.Records) != 1 {
+		t.Fatalf("snapshot = %#v", snapshot)
+	}
+	if after := deploymentStateDigestV1(t, dir); after != before {
+		t.Fatalf("read changed state:\n%s\n%s", before, after)
+	}
+}
+
 // deploymentStateDigestV1 lists every state file with its bytes.
 func deploymentStateDigestV1(t *testing.T, dir string) string {
 	t.Helper()
@@ -330,4 +492,128 @@ func TestAppInvocationV1BoundsProjectedBytes(t *testing.T) {
 	if err := validateAppInvocationV1(owner); err == nil {
 		t.Fatal("accepted a projection one byte over 8 KiB")
 	}
+}
+
+func TestAppRunOperationsRequireOperationLock(t *testing.T) {
+	var lock *OperationLock
+	_, allocateErr := lock.AllocateAppRunIDV1()
+	_, admitErr := lock.AdmitAppInvocationV1(AppInvocationV1{})
+	_, recordErr := lock.RecordAppInvocationV1(AppInvocationV1{})
+	_, snapshotErr := lock.ReadAppRunSnapshotV1()
+	_, settleErr := lock.SettleAppInvocationV1("run-0000000000000001")
+	for _, err := range []error{allocateErr, admitErr, recordErr, snapshotErr, settleErr, lock.PruneRunHistoryV1()} {
+		if err == nil || !strings.Contains(err.Error(), "operation lock") {
+			t.Fatalf("nil lock error = %v", err)
+		}
+	}
+}
+
+func corruptAppRunStateFileV1(t *testing.T, dir string, name string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, ".reploy", name), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireAppRunErrorsV1(t *testing.T, label string, errs ...error) {
+	t.Helper()
+	for index, err := range errs {
+		if err == nil {
+			t.Fatalf("%s operation %d succeeded", label, index)
+		}
+	}
+}
+
+func TestAppRunOperationsRefuseTerminalAuthority(t *testing.T) {
+	dir, lock, state := terminalGuardFixtureV1(t)
+	terminalGuardMustV1(t, lock.BeginTerminalRemovalV1(state))
+	_, allocateErr := lock.AllocateAppRunIDV1()
+	_, admitErr := lock.AdmitAppInvocationV1(appOwnerFixtureV1(t, "run-0000000000000001"))
+
+	requireAppRunErrorsV1(t, "bound terminal", allocateErr, admitErr)
+	terminalGuardMustV1(t, lock.Unlock())
+	unbound, err := AcquireExistingOperationLock(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unbound.Unlock()
+	_, recordErr := unbound.RecordAppInvocationV1(appOwnerFixtureV1(t, "run-0000000000000001"))
+	_, settleErr := unbound.SettleAppInvocationV1("run-0000000000000001")
+	requireAppRunErrorsV1(t, "unbound terminal", recordErr, settleErr, unbound.PruneRunHistoryV1())
+}
+
+func TestAppRunOperationsRefuseCorruptStateWithoutChange(t *testing.T) {
+	owner := appOwnerFixtureV1(t, "run-0000000000000001")
+	t.Run("queue", func(t *testing.T) {
+		dir, lock := appRunTestLockV1(t)
+		writeRunHistoryFixtureV1(t, dir, runHistoryRecordFixtureV1(t, "run-0000000000000009", historyTimeV1(1)))
+		corruptAppRunStateFileV1(t, dir, liveRunQueueFilenameV1)
+		before := deploymentStateDigestV1(t, dir)
+		_, allocateErr := lock.AllocateAppRunIDV1()
+		_, admitErr := lock.AdmitAppInvocationV1(owner)
+		_, recordErr := lock.RecordAppInvocationV1(owner)
+		_, snapshotErr := lock.ReadAppRunSnapshotV1()
+		_, settleErr := lock.SettleAppInvocationV1(owner.RunID)
+
+		requireAppRunErrorsV1(t, "corrupt queue", allocateErr, admitErr, recordErr, snapshotErr, settleErr, lock.PruneRunHistoryV1())
+		if deploymentStateDigestV1(t, dir) != before {
+			t.Fatal("refused operation changed corrupt state")
+		}
+	})
+	t.Run("history", func(t *testing.T) {
+		dir, lock := appRunTestLockV1(t)
+		commitAppOwnersV1(t, lock, owner)
+		corruptAppRunStateFileV1(t, dir, runHistoryFilenameV1)
+		_, allocateErr := lock.AllocateAppRunIDV1()
+		_, snapshotErr := lock.ReadAppRunSnapshotV1()
+		requireAppRunErrorsV1(t, "corrupt history", allocateErr, snapshotErr)
+	})
+}
+
+func TestAppRunOperationsRefuseInvalidInputsAndFailedWrites(t *testing.T) {
+	dir, lock := appRunTestLockV1(t)
+	original, originalReplace := appRunIDRandomV1, replaceAtomicStateFile
+	t.Cleanup(func() { appRunIDRandomV1, replaceAtomicStateFile = original, originalReplace })
+	appRunIDRandomV1 = bytes.NewReader(nil)
+	_, allocateErr := lock.AllocateAppRunIDV1()
+	invalid := appOwnerFixtureV1(t, "run-0000000000000001")
+	invalid.CommandName = "bad\nname"
+	_, invalidErr := lock.AdmitAppInvocationV1(invalid)
+	_, settleErr := lock.SettleAppInvocationV1("run-1")
+	requireAppRunErrorsV1(t, "invalid input", allocateErr, invalidErr, settleErr)
+
+	owner := appOwnerFixtureV1(t, "run-0000000000000001")
+	lease, err := lock.AcquireLiveRunLeaseV1(owner.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	replaceAtomicStateFile = func(string, string) error { return errors.New("injected queue write failure") }
+	_, admitErr := lock.AdmitAppInvocationV1(owner)
+	replaceAtomicStateFile = originalReplace
+	if _, err := lock.AdmitAppInvocationV1(owner); err != nil {
+		t.Fatal(err)
+	}
+	identity := owner
+	identity.Environment = "other"
+	_, mergeErr := lock.RecordAppInvocationV1(identity)
+	waiting := owner
+	waiting.Phase = AppRunPhaseWaitingV1
+	replaceAtomicStateFile = func(string, string) error { return errors.New("injected queue write failure") }
+	_, recordErr := lock.RecordAppInvocationV1(waiting)
+	replaceAtomicStateFile = originalReplace
+	requireAppRunErrorsV1(t, "write or merge", admitErr, mergeErr, recordErr)
+	if queue, _, err := lock.ReadLiveRunQueueV1(); err != nil || queue.AppInvocations[0].Phase != AppRunPhaseAdmittingV1 {
+		t.Fatalf("failed record changed ownership: %#v, %v", queue, err)
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, ".reploy", "run-0000000000000002"+controlLeaseSuffixV1), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	commitAppOwnersV1(t, lock, owner, appOwnerFixtureV1(t, "run-0000000000000002"))
+	_, probeErr := lock.ReadAppRunSnapshotV1()
+	requireAppRunErrorsV1(t, "non-regular lease", probeErr, lock.RequireQueueEntryLeaseHeldV1("run-0000000000000002"))
+	terminalGuardMustV1(t, lock.Unlock())
+	_, unlockedErr := lock.ReadAppRunSnapshotV1()
+	requireAppRunErrorsV1(t, "released lock", unlockedErr)
 }

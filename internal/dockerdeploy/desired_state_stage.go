@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/omry/reploy/internal/blueprint"
@@ -23,12 +26,17 @@ type DesiredStateStageInputV1 struct {
 type desiredStateStageBackendV1 struct {
 	probeNative func(context.Context) (blueprint.Platform, error)
 	setState    func(context.Context, string, blueprint.Document, blueprint.Platform, string, bool, *deploy.PackageOverridesV1) (deploy.DesiredStateUpdateResult, error)
+	warnings    io.Writer
 }
 
 // StageDesiredStateV1 records the resolved blueprint and one selected target.
 // It never resolves providers or builds an image.
 func StageDesiredStateV1(ctx context.Context, input DesiredStateStageInputV1) (deploy.DesiredStateUpdateResult, error) {
-	return stageDesiredStateV1(ctx, input, desiredStateStageBackendV1{
+	return stageDesiredStateV1(ctx, input, defaultDesiredStateStageBackendV1())
+}
+
+func defaultDesiredStateStageBackendV1() desiredStateStageBackendV1 {
+	return desiredStateStageBackendV1{
 		probeNative: ProbeDockerNativePlatform,
 		setState: func(ctx context.Context, dir string, document blueprint.Document, platform blueprint.Platform, source string, create bool, overrides *deploy.PackageOverridesV1) (deploy.DesiredStateUpdateResult, error) {
 			if overrides != nil {
@@ -47,7 +55,21 @@ func StageDesiredStateV1(ctx context.Context, input DesiredStateStageInputV1) (d
 			}
 			return deploy.SetStagedDesiredStateV1(ctx, dir, document, platform, registry.ValidatePackageRequest, source, create)
 		},
-	})
+		warnings: os.Stderr,
+	}
+}
+
+// runHistoryMaintenanceWarningV1 bounds a prune failure that must not fail an
+// already committed settings update.
+func runHistoryMaintenanceWarningV1(err error) string {
+	message := err.Error()
+	if len(message) > 512 {
+		message = strings.ToValidUTF8(message[:512], "") + "..."
+	}
+	if errors.Is(err, deploy.ErrRunHistoryPrunePublishedV1) || errors.Is(err, deploy.ErrRunHistoryPruneUnknownV1) {
+		return message
+	}
+	return "run history maintenance deferred. The previous history is retained and a later mutating operation retries: " + message
 }
 
 func stageDesiredStateV1(ctx context.Context, input DesiredStateStageInputV1, backend desiredStateStageBackendV1) (deploy.DesiredStateUpdateResult, error) {
@@ -68,10 +90,18 @@ func stageDesiredStateV1(ctx context.Context, input DesiredStateStageInputV1, ba
 	if err != nil {
 		return deploy.DesiredStateUpdateResult{}, err
 	}
-	return backend.setState(
+	result, err := backend.setState(
 		ctx, input.DeploymentDir, input.Document, selected,
 		input.BlueprintSource, input.Create, input.InitialOverrides,
 	)
+	warnRunHistoryMaintenanceV1(backend.warnings, result.HistoryPruneError)
+	return result, err
+}
+
+func warnRunHistoryMaintenanceV1(w io.Writer, err error) {
+	if err != nil && w != nil {
+		fmt.Fprintln(w, "warning:", runHistoryMaintenanceWarningV1(err))
+	}
 }
 
 func selectDesiredStateTargetV1(ctx context.Context, input DesiredStateStageInputV1, probeNative func(context.Context) (blueprint.Platform, error)) (blueprint.Platform, error) {
@@ -97,6 +127,7 @@ func selectDesiredStateTargetV1(ctx context.Context, input DesiredStateStageInpu
 // resolved blueprint already stored in state-v1.
 func RestageCurrentDesiredPlatformV1(ctx context.Context, deploymentDir string, explicitPlatform string) (deploy.DesiredStateUpdateResult, error) {
 	result, err := restageCurrentDesiredPlatformV1(ctx, deploymentDir, explicitPlatform, ProbeDockerNativePlatform)
+	warnRunHistoryMaintenanceV1(os.Stderr, result.HistoryPruneError)
 	if err != nil {
 		return result, err
 	}

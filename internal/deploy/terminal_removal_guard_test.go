@@ -257,3 +257,40 @@ func terminalGuardMustV1(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+func TestTerminalQueueCleanupRetainsAppOwnersV1(t *testing.T) {
+	dir, lock, state := terminalGuardFixtureV1(t)
+	owner := appOwnerFixtureV1(t, "run-0000000000000002")
+	owner.Phase = AppRunPhaseWaitingV1
+	queue := NewLiveRunQueueV1()
+	queue.Runs = []LiveRunV1{
+		{ID: "control-0000000000000001", Kind: LiveRunKindControlV1, Name: string(ControlOperationStageV1), GenerationReference: "generation", Status: LiveRunStatusActiveV1, Exclusive: true, BootSession: owner.BootSession},
+		{ID: owner.RunID, Kind: LiveRunKindAppV1, Name: "app", GenerationReference: "generation", Status: LiveRunStatusWaitingV1, BootSession: owner.BootSession},
+	}
+	queue.AppInvocations = []AppInvocationV1{owner}
+	terminalGuardMustV1(t, lock.CommitLiveRunQueueV1(queue))
+	terminalGuardMustV1(t, lock.BeginTerminalRemovalV1(state))
+	if _, _, err := lock.RemoveControlMarkerV1(queue.Runs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	after, _, err := lock.ReadLiveRunQueueV1()
+	if err != nil || len(after.Runs) != 0 || !reflect.DeepEqual(after.AppInvocations, queue.AppInvocations) {
+		t.Fatalf("terminal cleanup dropped app ownership: %#v, %v", after, err)
+	}
+	creating := createdAppOwnerFixtureV1(t, owner.RunID)
+	creating.Phase, creating.ContainerID = AppRunPhaseCreatingV1, ""
+	if _, err := lock.RecordAppInvocationV1(creating); err == nil {
+		t.Fatal("terminal removal advanced an app run toward start")
+	}
+	canceled := owner
+	canceled.Phase, canceled.TerminalCause, canceled.ControlIntent = AppRunPhaseCanceledV1, AppRunCauseCanceledV1, AppRunIntentCancelV1
+	if _, err := lock.RecordAppInvocationV1(canceled); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := lock.SettleAppInvocationV1(owner.RunID); err != nil || !settled {
+		t.Fatalf("terminal settlement = %t, %v", settled, err)
+	}
+	if history, _, err := readRunHistoryPathV1(filepath.Join(dir, ".reploy", runHistoryFilenameV1)); err != nil || len(history.Records) != 1 {
+		t.Fatalf("terminal history = %#v, %v", history, err)
+	}
+}
