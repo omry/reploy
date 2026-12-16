@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"reflect"
 
@@ -30,6 +32,8 @@ type forceReplaceStagedDesiredStateBackendV1 struct {
 	removeCompanion func(context.Context, *deploy.OperationLock, OwnedImageReferenceV1, deploy.EnvironmentGenerationState, string, string) error
 	cleanupStorage  func(*deploy.OperationLock, providerstore.Store, *deploy.BuildLockV1) error
 	commit          func(*deploy.OperationLock, *deploy.EnvironmentGenerationState, deploy.StateV1) error
+	pruneHistory    func(*deploy.OperationLock) error
+	warnings        io.Writer
 	stageSame       func(context.Context, DesiredStateStageInputV1) (deploy.DesiredStateUpdateResult, error)
 	probeNative     func(context.Context) (blueprint.Platform, error)
 }
@@ -90,6 +94,7 @@ func ForceReplaceStagedDesiredStateV1(ctx context.Context, input ForceReplaceSta
 		commit: func(operation *deploy.OperationLock, expected *deploy.EnvironmentGenerationState, state deploy.StateV1) error {
 			return operation.CommitStateV1(expected, state)
 		},
+		warnings:    os.Stderr,
 		stageSame:   StageDesiredStateV1,
 		probeNative: ProbeDockerNativePlatform,
 	})
@@ -449,6 +454,12 @@ func forceReplaceStagedDesiredStateV1(
 		return result, errors.Join(fmt.Errorf("write force-replacement staged state after former owners retired: %w", err), readErr)
 	}
 	result = deploy.DesiredStateUpdateResult{State: candidate, Changed: true}
+	prune := backend.pruneHistory
+	if prune == nil {
+		prune = (*deploy.OperationLock).PruneRunHistoryV1
+	}
+	result.HistoryPruneError = prune(operation)
+	warnRunHistoryMaintenanceV1(backend.warnings, result.HistoryPruneError)
 	if err := cleanupStorage(operation, store, nil); err != nil {
 		return result, fmt.Errorf("staging was replaced but storage cleanup remains pending; retry the command: %w", err)
 	}
