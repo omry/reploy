@@ -17,6 +17,8 @@ var ErrDesiredStateAlreadyExists = errors.New("deployment desired state already 
 type DesiredStateUpdateResult struct {
 	State   StateV1
 	Changed bool
+	// HistoryPruneError reports deferred maintenance after successful staging.
+	HistoryPruneError error
 }
 
 // SetDesiredStateV1 atomically stages a resolved blueprint and selected target
@@ -30,7 +32,7 @@ func SetDesiredStateV1(
 	platform blueprint.Platform,
 	validatePackage PackageRequestValidator,
 ) (result DesiredStateUpdateResult, err error) {
-	return setDesiredStateV1(ctx, deploymentDir, document, platform, validatePackage, nil, "", false, nil)
+	return setDesiredStateV1(ctx, deploymentDir, document, platform, validatePackage, nil, "", false, nil, nil)
 }
 
 // CreateDesiredStateV1 atomically stages a new deployment and refuses to
@@ -43,7 +45,7 @@ func CreateDesiredStateV1(
 	platform blueprint.Platform,
 	validatePackage PackageRequestValidator,
 ) (result DesiredStateUpdateResult, err error) {
-	return setDesiredStateV1(ctx, deploymentDir, document, platform, validatePackage, nil, "", true, nil)
+	return setDesiredStateV1(ctx, deploymentDir, document, platform, validatePackage, nil, "", true, nil, nil)
 }
 
 // SetStagedDesiredStateV1 records the author-provided blueprint text alongside
@@ -58,7 +60,7 @@ func SetStagedDesiredStateV1(
 	requireMissing bool,
 ) (result DesiredStateUpdateResult, err error) {
 	staging := &StagingStateV1{Schema: StagingStateSchemaV1}
-	return setDesiredStateV1(ctx, deploymentDir, document, platform, validatePackage, staging, blueprintSource, requireMissing, nil)
+	return setDesiredStateV1(ctx, deploymentDir, document, platform, validatePackage, staging, blueprintSource, requireMissing, nil, nil)
 }
 
 // CreateStagedDesiredStateWithPackageOverridesV1 records a new staged
@@ -77,7 +79,7 @@ func CreateStagedDesiredStateWithPackageOverridesV1(
 	staging := &StagingStateV1{Schema: StagingStateSchemaV1}
 	return setDesiredStateV1(
 		ctx, deploymentDir, document, platform, validatePackage,
-		staging, blueprintSource, true, &overrides,
+		staging, blueprintSource, true, &overrides, nil,
 	)
 }
 
@@ -91,14 +93,15 @@ func setDesiredStateV1(
 	blueprintSource string,
 	requireMissing bool,
 	initialOverrides *PackageOverridesV1,
+	observe func(phase string, receiver *OperationLock),
 ) (result DesiredStateUpdateResult, err error) {
 	lock, err := AcquireOperationLock(ctx, deploymentDir)
 	if err != nil {
 		return DesiredStateUpdateResult{}, err
 	}
 	defer func() {
-		if unlockErr := lock.Unlock(); err == nil && unlockErr != nil {
-			err = unlockErr
+		if unlockErr := lock.Unlock(); unlockErr != nil {
+			err = errors.Join(err, unlockErr)
 		}
 	}()
 
@@ -198,6 +201,13 @@ func setDesiredStateV1(
 	if err != nil {
 		return DesiredStateUpdateResult{}, err
 	}
+	// Prune while the publication lock still protects the settings we read.
+	prune := func() error {
+		if observe != nil {
+			observe("prune", lock)
+		}
+		return lock.PruneRunHistoryV1()
+	}
 	result = DesiredStateUpdateResult{State: candidate, Changed: true}
 	if found {
 		currentBytes, encodeErr := EncodeStateV1(current)
@@ -206,6 +216,7 @@ func setDesiredStateV1(
 		}
 		if bytes.Equal(currentBytes, candidateBytes) {
 			result.Changed = false
+			result.HistoryPruneError = prune()
 			return result, nil
 		}
 	}
@@ -221,6 +232,10 @@ func setDesiredStateV1(
 		}
 		return DesiredStateUpdateResult{}, fmt.Errorf("write deployment state: %w", err)
 	}
+	if observe != nil {
+		observe("commit", lock)
+	}
+	result.HistoryPruneError = prune()
 	return result, nil
 }
 
