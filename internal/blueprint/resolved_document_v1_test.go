@@ -129,3 +129,92 @@ func TestDecodeResolvedDocumentV1NamesEnvironmentOnPostDecodeFailures(t *testing
 		})
 	}
 }
+
+func settingsTestDocument(settings *EnvironmentSettings) Document {
+	return Document{
+		Blueprint:   Metadata{Schema: 1, Version: "1.0.0"},
+		Environment: Environment{ID: "demo", Settings: settings},
+	}
+}
+
+func TestResolvedDocumentV1DefaultSettingsKeepOldBytes(t *testing.T) {
+	absent, err := EncodeResolvedDocumentV1(settingsTestDocument(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(absent), "Settings") {
+		t.Fatalf("absent settings changed resolved bytes: %s", absent)
+	}
+	for _, settings := range []*EnvironmentSettings{
+		{}, {RunHistory: &RunHistorySettings{Limit: DefaultRunHistoryLimit}},
+	} {
+		payload, err := EncodeResolvedDocumentV1(settingsTestDocument(settings))
+		if err != nil || payload != absent {
+			t.Fatalf("default settings %#v encoded %s, %v; want %s", settings, payload, err, absent)
+		}
+	}
+}
+
+func TestResolvedDocumentV1RoundTripsNondefaultSettings(t *testing.T) {
+	settings := &EnvironmentSettings{RunHistory: &RunHistorySettings{Limit: 0, MaxAgeSeconds: 36 * 3600}}
+	payload, err := EncodeResolvedDocumentV1(settingsTestDocument(settings))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeResolvedDocumentV1(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Environment.EffectiveRunHistory() != *settings.RunHistory {
+		t.Fatalf("decoded settings = %#v", decoded.Environment.Settings)
+	}
+	absent, _ := EncodeResolvedDocumentV1(settingsTestDocument(nil))
+	first, _ := ResolvedDocumentDigestV1(payload)
+	second, _ := ResolvedDocumentDigestV1(absent)
+	if first == second {
+		t.Fatal("nondefault settings did not change the full-content blueprint digest")
+	}
+}
+
+func TestResolvedDocumentV1RejectsNoncanonicalOrInvalidSettings(t *testing.T) {
+	canonicalSettings := `{"RunHistory":{"Limit":7,"MaxAgeSeconds":86400}}`
+	canonical, err := EncodeResolvedDocumentV1(settingsTestDocument(&EnvironmentSettings{
+		RunHistory: &RunHistorySettings{Limit: 7, MaxAgeSeconds: 86400},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := `"Settings":` + canonicalSettings
+	if strings.Count(string(canonical), marker) != 1 {
+		t.Fatalf("canonical payload lacks exactly one %s: %s", marker, canonical)
+	}
+	// insert changes only the Settings JSON text and keeps every other
+	// canonical byte, so rejections come from the settings alone.
+	insert := func(settings string) ResolvedDocumentV1 {
+		return ResolvedDocumentV1(strings.Replace(string(canonical), marker, `"Settings":`+settings, 1))
+	}
+	if insert(canonicalSettings) != canonical {
+		t.Fatal("insert did not preserve canonical bytes")
+	}
+	if _, err := DecodeResolvedDocumentV1(insert(canonicalSettings)); err != nil {
+		t.Fatalf("valid control settings rejected: %v", err)
+	}
+	for name, settings := range map[string]string{
+		"null":             `null`,
+		"empty":            `{}`,
+		"default":          `{"RunHistory":{"Limit":100}}`,
+		"negative limit":   `{"RunHistory":{"Limit":-1}}`,
+		"large limit":      `{"RunHistory":{"Limit":1001}}`,
+		"zero age written": `{"RunHistory":{"Limit":5,"MaxAgeSeconds":0}}`,
+		"long age":         `{"RunHistory":{"Limit":5,"MaxAgeSeconds":315360001}}`,
+		"unknown field":    `{"RunHistory":{"Limit":5,"Count":1}}`,
+		"fractional limit": `{"RunHistory":{"Limit":5.5}}`,
+		"unknown group":    `{"Retention":{}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := DecodeResolvedDocumentV1(insert(settings)); err == nil {
+				t.Fatalf("decoded settings %s", settings)
+			}
+		})
+	}
+}

@@ -1,6 +1,7 @@
 package blueprint
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -40,6 +41,10 @@ type Environment struct {
 	Mounts          map[string]EnvironmentMount
 	Commands        map[string]Command
 	Workload        *Workload
+	// Settings holds validated operational settings. It never enters build,
+	// package, runtime-policy or startup-verifier inputs. All-default settings
+	// normalize to nil so existing resolved blueprint bytes are unchanged.
+	Settings *EnvironmentSettings `json:"Settings,omitempty"`
 }
 
 type EnvironmentRuntime struct {
@@ -353,3 +358,53 @@ const (
 	InstallScopeUser   InstallScope = "user"
 	InstallScopeSystem InstallScope = "system"
 )
+
+const (
+	// DefaultRunHistoryLimit is the retained settled-run count when a blueprint
+	// does not configure environment.settings.run_history.limit.
+	DefaultRunHistoryLimit = 100
+	// MaxRunHistoryLimit bounds the configured settled-run count.
+	MaxRunHistoryLimit = 1000
+	// MaxRunHistoryAgeSeconds bounds max_age at 3650 days.
+	MaxRunHistoryAgeSeconds int64 = 3650 * 24 * 60 * 60
+)
+
+// EnvironmentSettings holds validated operational settings that do not change
+// the environment image, packages, runtime policy or startup verification.
+type EnvironmentSettings struct {
+	RunHistory *RunHistorySettings `json:"RunHistory,omitempty"`
+}
+
+// RunHistorySettings bounds retained terminal app-run history. A zero
+// MaxAgeSeconds means no age limit.
+type RunHistorySettings struct {
+	Limit         int
+	MaxAgeSeconds int64 `json:"MaxAgeSeconds,omitempty"`
+}
+
+// EffectiveRunHistory returns the run-history settings with defaults applied.
+func (environment Environment) EffectiveRunHistory() RunHistorySettings {
+	if environment.Settings == nil || environment.Settings.RunHistory == nil {
+		return RunHistorySettings{Limit: DefaultRunHistoryLimit}
+	}
+	return *environment.Settings.RunHistory
+}
+
+// canonicalEnvironmentSettings validates settings and returns their canonical
+// form, which is nil when every value is the default.
+func canonicalEnvironmentSettings(settings *EnvironmentSettings) (*EnvironmentSettings, error) {
+	if settings == nil || settings.RunHistory == nil {
+		return nil, nil
+	}
+	history := *settings.RunHistory
+	if history.Limit < 0 || history.Limit > MaxRunHistoryLimit {
+		return nil, fmt.Errorf("environment.settings.run_history.limit must be between 0 and %d", MaxRunHistoryLimit)
+	}
+	if history.MaxAgeSeconds < 0 || history.MaxAgeSeconds > MaxRunHistoryAgeSeconds {
+		return nil, fmt.Errorf("environment.settings.run_history.max_age must be a positive duration of at most 3650d")
+	}
+	if history.Limit == DefaultRunHistoryLimit && history.MaxAgeSeconds == 0 {
+		return nil, nil
+	}
+	return &EnvironmentSettings{RunHistory: &history}, nil
+}
