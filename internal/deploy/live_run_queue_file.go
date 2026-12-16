@@ -488,6 +488,9 @@ func recoverLiveRunQueuePathV1(path string, session string, terminal bool) (Live
 		return LiveRunRecoveryV1{}, err
 	}
 	directory := filepath.Dir(path)
+	// A modern app owner keeps its lease file as evidence and its own exact
+	// ownership, so recovery never synthesizes name-based legacy cleanup.
+	owners := appInvocationIDsV1(queue)
 	result := cloneLiveRunQueueV1(queue)
 	result.Runs = result.Runs[:0]
 	recovery := LiveRunRecoveryV1{
@@ -502,7 +505,14 @@ func recoverLiveRunQueuePathV1(path string, session string, terminal bool) (Live
 		case entry.BootSession != session:
 			reason = LiveRunRecoveryPriorSessionV1
 		default:
-			abandoned, err := queueEntryLeaseAbandonedV1(directory, entry.ID)
+			var abandoned bool
+			if owners[entry.ID] {
+				var state QueueEntryLeaseStateV1
+				state, err = probeQueueEntryLeaseV1(directory, entry.ID)
+				abandoned = state != QueueEntryLeaseHeldV1
+			} else {
+				abandoned, err = queueEntryLeaseAbandonedV1(directory, entry.ID)
+			}
 			if err != nil {
 				return LiveRunRecoveryV1{}, err
 			}
@@ -516,13 +526,13 @@ func recoverLiveRunQueuePathV1(path string, session string, terminal bool) (Live
 			}
 			continue
 		}
-		if reason != LiveRunRecoveryAbandonedOwnerV1 {
+		if reason != LiveRunRecoveryAbandonedOwnerV1 && !owners[entry.ID] {
 			if err := removeQueueEntryLeasePathV1(filepath.Join(directory, entry.ID+controlLeaseSuffixV1)); err != nil {
 				return LiveRunRecoveryV1{}, err
 			}
 		}
 		recovery.Removed = append(recovery.Removed, RecoveredLiveRunV1{Run: entry, Reason: reason})
-		if entry.Container != "" {
+		if entry.Container != "" && !owners[entry.ID] {
 			result.Cleanup = append(result.Cleanup, LiveRunContainerCleanupV1{
 				Container: entry.Container,
 				RunID:     entry.ID,
@@ -550,6 +560,9 @@ func recoverLiveRunQueuePathV1(path string, session string, terminal bool) (Live
 	retained := make(map[string]bool, len(result.Runs))
 	for _, entry := range result.Runs {
 		retained[entry.ID] = true
+	}
+	for id := range owners {
+		retained[id] = true
 	}
 	for _, ownership := range result.ControlledSessions {
 		if retained[ownership.LiveRunID] {
@@ -753,7 +766,7 @@ func commitLiveRunQueuePathV1(path string, queue LiveRunQueueV1) error {
 	if err != nil {
 		return err
 	}
-	if len(queue.Runs) == 0 && len(queue.ControlledSessions) == 0 && len(queue.Cleanup) == 0 {
+	if len(queue.Runs) == 0 && len(queue.ControlledSessions) == 0 && len(queue.Cleanup) == 0 && len(queue.AppInvocations) == 0 {
 		return removeLiveRunQueuePathV1(path)
 	}
 	if err := writeAtomicStateFile(path, content, 0o600); err != nil {

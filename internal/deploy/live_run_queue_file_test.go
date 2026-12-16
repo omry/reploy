@@ -938,3 +938,101 @@ func TestOperationLockLiveRunQueueRejectsInvalidFilesAndUseAfterUnlock(t *testin
 		t.Fatalf("commit after unlock error = %v", err)
 	}
 }
+
+func TestOperationLockQueueRemovalPathsRetainAppOwners(t *testing.T) {
+	const runID = "run-0000000000000001"
+	for name, remove := range map[string]func(*OperationLock) error{
+		"remove live run": func(lock *OperationLock) error {
+			_, _, err := lock.RemoveLiveRunV1(runID)
+			return err
+		},
+		"complete controlled session": func(lock *OperationLock) error {
+			_, err := lock.CompleteControlledSessionV1(runID)
+			return err
+		},
+		"cancel waiting": func(lock *OperationLock) error {
+			_, _, err := lock.CancelWaitingLiveRunsV1()
+			return err
+		},
+		"remove marker": func(lock *OperationLock) error {
+			_, _, err := lock.RemoveControlMarkerV1("control-0000000000000001")
+			return err
+		},
+		"complete legacy cleanup": func(lock *OperationLock) error {
+			_, err := lock.CompleteLiveRunContainerCleanupV1("legacy-container")
+			return err
+		},
+		"recover abandoned owner": func(lock *OperationLock) error {
+			_, err := lock.RecoverLiveRunQueueV1()
+			return err
+		},
+		"recover prior session": func(lock *OperationLock) error {
+			_, err := lock.RecoverLiveRunQueueV1()
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, lock := appRunTestLockV1(t)
+			owner := createdAppOwnerFixtureV1(t, runID)
+			queue := NewLiveRunQueueV1()
+			queue.Runs = []LiveRunV1{
+				{ID: "control-0000000000000001", Kind: LiveRunKindControlV1, Name: string(ControlOperationStopV1), GenerationReference: "g", Status: LiveRunStatusActiveV1, Exclusive: true, BootSession: owner.BootSession},
+				{ID: runID, Kind: LiveRunKindAppV1, Name: "export", GenerationReference: "g", Status: LiveRunStatusWaitingV1, BootSession: owner.BootSession},
+			}
+			queue.Cleanup = []LiveRunContainerCleanupV1{{Container: "legacy-container", RunID: "run-0000000000000009", Kind: LiveRunKindAppV1, Name: "old", Reason: LiveRunRecoveryLegacyEntryV1}}
+			queue.AppInvocations = []AppInvocationV1{owner}
+			if strings.HasPrefix(name, "recover") {
+				queue.Runs = queue.Runs[1:]
+				queue.Runs[0].Status = LiveRunStatusActiveV1
+			}
+			if name == "recover prior session" {
+				queue.Runs[0].BootSession = "prior-boot-session"
+			}
+			if err := lock.CommitLiveRunQueueV1(queue); err != nil {
+				t.Fatal(err)
+			}
+			lease, err := lock.AcquireLiveRunLeaseV1(runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := lease.abandonForTest(); err != nil {
+				t.Fatal(err)
+			}
+			if err := remove(lock); err != nil {
+				t.Fatal(err)
+			}
+			after, found, err := lock.ReadLiveRunQueueV1()
+			if err != nil || !found || !reflect.DeepEqual(after.AppInvocations, []AppInvocationV1{owner}) {
+				t.Fatalf("app ownership after %s = %#v, found=%t, %v", name, after.AppInvocations, found, err)
+			}
+			for _, cleanup := range after.Cleanup {
+				if cleanup.RunID == runID {
+					t.Fatalf("modern run gained legacy cleanup: %#v", cleanup)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(dir, ".reploy", runID+controlLeaseSuffixV1)); err != nil {
+				t.Fatalf("lease evidence removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestModernAppRunsRefuseLegacyContainerAuthority(t *testing.T) {
+	_, lock := appRunTestLockV1(t)
+	owner := appOwnerFixtureV1(t, "run-0000000000000001")
+	queue := NewLiveRunQueueV1()
+	queue.Runs = []LiveRunV1{{ID: owner.RunID, Kind: LiveRunKindAppV1, Name: "export", GenerationReference: "g", Status: LiveRunStatusActiveV1, BootSession: owner.BootSession}}
+	queue.AppInvocations = []AppInvocationV1{owner}
+	if err := lock.CommitLiveRunQueueV1(queue); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.RecordLiveRunContainerV1(owner.RunID, "reploy-app"); err == nil {
+		t.Fatal("modern scheduling row recorded a container name")
+	}
+	if _, err := lock.CompleteLiveRunWithContainerCleanupV1(owner.RunID, "reploy-app"); err == nil {
+		t.Fatal("modern run created a legacy cleanup row")
+	}
+	if after, _, err := lock.ReadLiveRunQueueV1(); err != nil || !reflect.DeepEqual(after, queue) {
+		t.Fatalf("refused legacy authority changed queue: %#v, %v", after, err)
+	}
+}

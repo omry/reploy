@@ -61,6 +61,10 @@ type LiveRunQueueV1 struct {
 	Runs               []LiveRunV1                    `json:"runs"`
 	ControlledSessions []ControlledSessionOwnershipV1 `json:"controlled_sessions,omitempty"`
 	Cleanup            []LiveRunContainerCleanupV1    `json:"cleanup,omitempty"`
+	// AppInvocations is non-scheduling ordinary-app ownership. It retains
+	// resource evidence after its Runs row is removed, and modern runs
+	// never use Cleanup or LiveRunV1.Container.
+	AppInvocations []AppInvocationV1 `json:"app_invocations,omitempty"`
 }
 
 type ControlledSessionOwnershipV1 struct {
@@ -242,6 +246,9 @@ func ValidateLiveRunQueueV1(queue LiveRunQueueV1) error {
 		if index > 0 && queue.Cleanup[index-1].Container >= cleanup.Container {
 			return fmt.Errorf("live run queue cleanup entries must be sorted and unique by container")
 		}
+	}
+	if err := validateAppInvocationsV1(queue); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	waitingSeen := false
@@ -696,11 +703,16 @@ func cloneLiveRunQueueV1(queue LiveRunQueueV1) LiveRunQueueV1 {
 	if queue.Cleanup != nil {
 		cleanup = append([]LiveRunContainerCleanupV1{}, queue.Cleanup...)
 	}
+	var appInvocations []AppInvocationV1
+	if len(queue.AppInvocations) != 0 {
+		appInvocations = append([]AppInvocationV1{}, queue.AppInvocations...)
+	}
 	return LiveRunQueueV1{
 		Schema:             queue.Schema,
 		Runs:               append([]LiveRunV1{}, queue.Runs...),
 		ControlledSessions: controlledSessions,
 		Cleanup:            cleanup,
+		AppInvocations:     appInvocations,
 	}
 }
 
