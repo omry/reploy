@@ -501,7 +501,7 @@ func TestAppRunOperationsRequireOperationLock(t *testing.T) {
 	_, recordErr := lock.RecordAppInvocationV1(AppInvocationV1{})
 	_, snapshotErr := lock.ReadAppRunSnapshotV1()
 	_, settleErr := lock.SettleAppInvocationV1("run-0000000000000001")
-	for _, err := range []error{allocateErr, admitErr, recordErr, snapshotErr, settleErr, lock.PruneRunHistoryV1()} {
+	for _, err := range []error{allocateErr, admitErr, recordErr, snapshotErr, settleErr, lock.PruneRunHistoryV1(), lock.PublishAppRunIDFileV1("receipt", "run-0000000000000001")} {
 		if err == nil || !strings.Contains(err.Error(), "operation lock") {
 			t.Fatalf("nil lock error = %v", err)
 		}
@@ -529,8 +529,8 @@ func TestAppRunOperationsRefuseTerminalAuthority(t *testing.T) {
 	terminalGuardMustV1(t, lock.BeginTerminalRemovalV1(state))
 	_, allocateErr := lock.AllocateAppRunIDV1()
 	_, admitErr := lock.AdmitAppInvocationV1(appOwnerFixtureV1(t, "run-0000000000000001"))
-
-	requireAppRunErrorsV1(t, "bound terminal", allocateErr, admitErr)
+	publishErr := lock.PublishAppRunIDFileV1(filepath.Join(t.TempDir(), "receipt"), "run-0000000000000001")
+	requireAppRunErrorsV1(t, "bound terminal", allocateErr, admitErr, publishErr)
 	terminalGuardMustV1(t, lock.Unlock())
 	unbound, err := AcquireExistingOperationLock(t.Context(), dir)
 	if err != nil {
@@ -554,8 +554,8 @@ func TestAppRunOperationsRefuseCorruptStateWithoutChange(t *testing.T) {
 		_, recordErr := lock.RecordAppInvocationV1(owner)
 		_, snapshotErr := lock.ReadAppRunSnapshotV1()
 		_, settleErr := lock.SettleAppInvocationV1(owner.RunID)
-
-		requireAppRunErrorsV1(t, "corrupt queue", allocateErr, admitErr, recordErr, snapshotErr, settleErr, lock.PruneRunHistoryV1())
+		publishErr := lock.PublishAppRunIDFileV1(filepath.Join(t.TempDir(), "receipt"), owner.RunID)
+		requireAppRunErrorsV1(t, "corrupt queue", allocateErr, admitErr, recordErr, snapshotErr, settleErr, publishErr, lock.PruneRunHistoryV1())
 		if deploymentStateDigestV1(t, dir) != before {
 			t.Fatal("refused operation changed corrupt state")
 		}
@@ -616,4 +616,33 @@ func TestAppRunOperationsRefuseInvalidInputsAndFailedWrites(t *testing.T) {
 	terminalGuardMustV1(t, lock.Unlock())
 	_, unlockedErr := lock.ReadAppRunSnapshotV1()
 	requireAppRunErrorsV1(t, "released lock", unlockedErr)
+}
+
+func TestAppRunPublicationReturnsCancellationWriteFailure(t *testing.T) {
+	lock, owner := admittedRunIDFileOwnerV1(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "attempt.runid")
+	if err := CheckRunIDFileTargetV1(target); err != nil {
+		t.Fatal(err)
+	}
+	// A caller creates the destination between preflight and publication.
+	if err := os.WriteFile(target, []byte("already claimed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	original := replaceAtomicStateFile
+	t.Cleanup(func() { replaceAtomicStateFile = original })
+	writeErr := errors.New("failed to save cancellation")
+	replaceAtomicStateFile = func(string, string) error { return writeErr }
+	err := lock.PublishAppRunIDFileV1(target, owner.RunID)
+	replaceAtomicStateFile = original
+	if !errors.Is(err, writeErr) || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("missing publication or cancellation error: %v", err)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "already claimed\n" {
+		t.Fatalf("caller file = %q, %v", data, err)
+	}
+	queue, found, err := lock.ReadLiveRunQueueV1()
+	if err != nil || !found || !reflect.DeepEqual(queue.AppInvocations, []AppInvocationV1{owner}) {
+		t.Fatalf("lost admitting owner after failed cancellation: %#v, %v", queue, err)
+	}
 }
