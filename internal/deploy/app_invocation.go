@@ -1,7 +1,10 @@
 package deploy
 
 import (
+	"crypto/rand"
 	"fmt"
+	"io"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
@@ -12,11 +15,12 @@ import (
 )
 
 const (
-	maxAppInvocationsV1 = 256
-	maxAppRecordBytesV1 = 8 * 1024
-	maxAppTextBytesV1   = 1024
-	maxAppReasonCodesV1 = 16
-	maxAppExitCodeV1    = 255
+	maxAppInvocationsV1   = 256
+	maxAppRecordBytesV1   = 8 * 1024
+	maxAppTextBytesV1     = 1024
+	maxAppReasonCodesV1   = 16
+	maxAppRunIDAttemptsV1 = 8
+	maxAppExitCodeV1      = 255
 )
 
 // App run phases, start facts, cleanup states, terminal causes and control
@@ -102,6 +106,16 @@ type AppInvocationV1 struct {
 	// history publication so a repaired projection keeps it.
 	RetentionAt string `json:"retention_at,omitempty"`
 }
+
+// AppRunSnapshotV1 is one coherent read of live ownership, terminal history
+// and lease observations under the operation lock.
+type AppRunSnapshotV1 struct {
+	Queue   LiveRunQueueV1
+	History RunHistoryV1
+	Leases  map[string]QueueEntryLeaseStateV1
+}
+
+var appRunIDRandomV1 io.Reader = rand.Reader
 
 // FormatAppExitCodeV1 converts an engine exit to its private form. A value
 // outside 0..255 is unobserved rather than malformed.
@@ -316,7 +330,6 @@ func mergeAppInvocationV1(existing AppInvocationV1, next AppInvocationV1) (AppIn
 	for _, field := range []struct{ current, requested *string }{
 		{&merged.TerminalCause, &next.TerminalCause}, {&merged.ExitCode, &next.ExitCode},
 		{&merged.FinishedAt, &next.FinishedAt}, {&merged.ClientExitCode, &next.ClientExitCode},
-		{&merged.RetentionAt, &next.RetentionAt},
 	} {
 		if *field.current == "" {
 			*field.current = *field.requested
@@ -362,6 +375,200 @@ func mergeAppRunReasonsV1(existing []string, added []string) []string {
 		return nil
 	}
 	return merged
+}
+
+// AllocateAppRunIDV1 returns an ID absent from every live and retained
+// record. Exhaustion refuses; it never evicts ownership.
+func (lock *OperationLock) AllocateAppRunIDV1() (string, error) {
+	if lock == nil {
+		return "", fmt.Errorf("allocate app run ID requires an operation lock")
+	}
+	lock.mutex.Lock()
+	defer lock.mutex.Unlock()
+	if err := lock.requireWritableLocked(); err != nil {
+		return "", err
+	}
+	_, _, used, err := lock.readAppRunIDsLockedV1()
+	if err != nil {
+		return "", err
+	}
+	for attempt := 0; attempt < maxAppRunIDAttemptsV1; attempt++ {
+		id, err := newLiveRunIDV1(appRunIDRandomV1)
+		if err != nil {
+			return "", err
+		}
+		if !used[id] {
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("allocate app run ID: %d attempts collided with retained runs", maxAppRunIDAttemptsV1)
+}
+
+func (lock *OperationLock) readAppRunIDsLockedV1() (string, LiveRunQueueV1, map[string]bool, error) {
+	directory, err := lock.controlLeaseDirectoryLockedV1()
+	if err != nil {
+		return "", LiveRunQueueV1{}, nil, err
+	}
+	queue, _, err := readLiveRunQueuePathV1(filepath.Join(directory, liveRunQueueFilenameV1))
+	if err != nil {
+		return "", LiveRunQueueV1{}, nil, err
+	}
+	history, _, err := readRunHistoryPathV1(filepath.Join(directory, runHistoryFilenameV1))
+	if err != nil {
+		return "", LiveRunQueueV1{}, nil, err
+	}
+	used := map[string]bool{}
+	for _, run := range queue.Runs {
+		used[run.ID] = true
+	}
+	for _, cleanup := range queue.Cleanup {
+		used[cleanup.RunID] = true
+	}
+	for _, ownership := range queue.ControlledSessions {
+		used[ownership.LiveRunID] = true
+	}
+	for _, owner := range queue.AppInvocations {
+		used[owner.RunID] = true
+	}
+	for _, record := range history.Records {
+		used[record.Run.RunID] = true
+	}
+	return directory, queue, used, nil
+}
+
+// AdmitAppInvocationV1 publishes admitting ownership for a lease-holding
+// caller. Only identity fields are taken from owner. It refuses at the
+// protected-owner capacity instead of evicting ownership.
+func (lock *OperationLock) AdmitAppInvocationV1(owner AppInvocationV1) (AppInvocationV1, error) {
+	if lock == nil {
+		return AppInvocationV1{}, fmt.Errorf("admit app run requires an operation lock")
+	}
+	boot, err := CurrentBootSessionIDV1()
+	if err != nil {
+		return AppInvocationV1{}, err
+	}
+	admitted := AppInvocationV1{
+		RunID: owner.RunID, CommandName: owner.CommandName, Environment: owner.Environment,
+		GenerationReference: owner.GenerationReference, BuildIdentity: owner.BuildIdentity, BootSession: boot,
+		Phase: AppRunPhaseAdmittingV1, Started: AppRunStartedNoV1, CleanupState: AppRunCleanupNotNeededV1,
+	}
+	if err := validateAppInvocationV1(admitted); err != nil {
+		return AppInvocationV1{}, err
+	}
+	lock.mutex.Lock()
+	defer lock.mutex.Unlock()
+	if err := lock.requireWritableLocked(); err != nil {
+		return AppInvocationV1{}, err
+	}
+	directory, queue, used, err := lock.readAppRunIDsLockedV1()
+	if err != nil {
+		return AppInvocationV1{}, err
+	}
+	if used[admitted.RunID] {
+		return AppInvocationV1{}, fmt.Errorf("app run ID %q is already recorded", admitted.RunID)
+	}
+	if state, err := probeQueueEntryLeaseV1(directory, admitted.RunID); err != nil || state != QueueEntryLeaseHeldV1 {
+		return AppInvocationV1{}, fmt.Errorf("app run %q lease is not held: %v", admitted.RunID, err)
+	}
+	if len(queue.AppInvocations) >= maxAppInvocationsV1 {
+		return AppInvocationV1{}, fmt.Errorf("deployment already protects %d app runs; settle or stop one first", maxAppInvocationsV1)
+	}
+	insert := sort.Search(len(queue.AppInvocations), func(index int) bool {
+		return queue.AppInvocations[index].RunID >= admitted.RunID
+	})
+	queue.AppInvocations = slices.Insert(queue.AppInvocations, insert, admitted)
+	if err := commitLiveRunQueuePathV1(filepath.Join(directory, liveRunQueueFilenameV1), queue); err != nil {
+		return AppInvocationV1{}, err
+	}
+	return admitted, nil
+}
+
+// RecordAppInvocationV1 merges new facts into existing live ownership. It
+// never recreates an owner that another actor already retired.
+func (lock *OperationLock) RecordAppInvocationV1(next AppInvocationV1) (AppInvocationV1, error) {
+	if lock == nil {
+		return AppInvocationV1{}, fmt.Errorf("record app run requires an operation lock")
+	}
+	lock.mutex.Lock()
+	defer lock.mutex.Unlock()
+	if err := lock.requireRetirementLocked(); err != nil {
+		return AppInvocationV1{}, err
+	}
+	path, err := lock.liveRunQueuePathLockedV1()
+	if err != nil {
+		return AppInvocationV1{}, err
+	}
+	queue, _, err := readLiveRunQueuePathV1(path)
+	if err != nil {
+		return AppInvocationV1{}, err
+	}
+	index := slices.IndexFunc(queue.AppInvocations, func(owner AppInvocationV1) bool { return owner.RunID == next.RunID })
+	if index < 0 {
+		return AppInvocationV1{}, fmt.Errorf("app run %q has no live ownership", next.RunID)
+	}
+	existing := queue.AppInvocations[index]
+	if next.RetentionAt != "" && next.RetentionAt != existing.RetentionAt {
+		return AppInvocationV1{}, fmt.Errorf("only settlement can assign the retention time for app run %q", next.RunID)
+	}
+	merged, err := mergeAppInvocationV1(existing, next)
+	if err != nil {
+		return AppInvocationV1{}, err
+	}
+	if len(lock.retirementState) != 0 && merged.Phase != existing.Phase &&
+		slices.Contains([]string{AppRunPhaseCreatingV1, AppRunPhaseCreatedV1, AppRunPhaseStartingV1, AppRunPhaseRunningV1}, merged.Phase) {
+		return AppInvocationV1{}, fmt.Errorf("terminal removal cannot advance app run %q toward start", next.RunID)
+	}
+	if reflect.DeepEqual(merged, existing) {
+		return merged, nil
+	}
+	queue.AppInvocations[index] = merged
+	if err := commitLiveRunQueuePathV1(path, queue); err != nil {
+		return AppInvocationV1{}, err
+	}
+	return merged, nil
+}
+
+// ReadAppRunSnapshotV1 reads ownership and history and probes leases without
+// creating, unlinking, repairing or pruning anything. It works under
+// AcquireExistingOperationLock.
+func (lock *OperationLock) ReadAppRunSnapshotV1() (AppRunSnapshotV1, error) {
+	if lock == nil {
+		return AppRunSnapshotV1{}, fmt.Errorf("read app runs requires an operation lock")
+	}
+	lock.mutex.Lock()
+	defer lock.mutex.Unlock()
+	directory, err := lock.controlLeaseDirectoryLockedV1()
+	if err != nil {
+		return AppRunSnapshotV1{}, err
+	}
+	snapshot := AppRunSnapshotV1{Leases: map[string]QueueEntryLeaseStateV1{}}
+	if snapshot.Queue, _, err = readLiveRunQueuePathV1(filepath.Join(directory, liveRunQueueFilenameV1)); err != nil {
+		return AppRunSnapshotV1{}, err
+	}
+	if snapshot.History, _, err = readRunHistoryPathV1(filepath.Join(directory, runHistoryFilenameV1)); err != nil {
+		return AppRunSnapshotV1{}, err
+	}
+	// A published projection can coexist with its live owner only while
+	// retirement is pending. Both copies must describe the same facts.
+	live := make(map[string]*AppInvocationV1, len(snapshot.Queue.AppInvocations))
+	for _, run := range snapshot.Queue.Runs {
+		live[run.ID] = nil
+	}
+	for i := range snapshot.Queue.AppInvocations {
+		owner := &snapshot.Queue.AppInvocations[i]
+		live[owner.RunID] = owner
+	}
+	for _, record := range snapshot.History.Records {
+		if owner, found := live[record.Run.RunID]; found && (owner == nil || !sameRunHistoryRecordV1(record, projectRunHistoryRecordV1(*owner))) {
+			return AppRunSnapshotV1{}, fmt.Errorf("run history conflicts with live ownership for %q", record.Run.RunID)
+		}
+	}
+	for id := range live {
+		if snapshot.Leases[id], err = probeQueueEntryLeaseV1(directory, id); err != nil {
+			return AppRunSnapshotV1{}, err
+		}
+	}
+	return snapshot, nil
 }
 
 func appInvocationIDsV1(queue LiveRunQueueV1) map[string]bool {

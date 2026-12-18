@@ -117,6 +117,22 @@ func runProviderInstallV1(
 	input providerInstallRunInputV1,
 	backend providerInstallRunBackend,
 ) (result deploy.StateV1, err error) {
+	var historyWarning string
+	defer func() {
+		if err != nil {
+			if historyWarning != "" {
+				err = fmt.Errorf("%w; %s", err, historyWarning)
+			}
+			return
+		}
+		if historyWarning != "" && input.result == nil {
+			output := input.RunOptions.Progress
+			if output == nil {
+				output = input.RunOptions.Stderr
+			}
+			writeProviderBuildProgress(output, "warning: %s", historyWarning)
+		}
+	}()
 	if ctx == nil {
 		return deploy.StateV1{}, fmt.Errorf("run provider install requires a context")
 	}
@@ -475,6 +491,12 @@ func runProviderInstallV1(
 	ready, _, err := backend.markReady(destinationOperation, plan.Installation)
 	if err != nil {
 		return published, fmt.Errorf("host configuration succeeded but installation could not be marked ready: %w; rerun reploy install", err)
+	}
+	if pruneErr := pruneProviderInstallHistoryV1(destinationOperation); pruneErr != nil {
+		historyWarning = runHistoryMaintenanceWarningV1(pruneErr)
+		if input.result != nil {
+			input.result.Warnings = append(input.result.Warnings, historyWarning)
+		}
 	}
 	if input.Install.Start {
 		writeProviderBuildProgress(input.RunOptions.Progress, "starting installed service")
