@@ -2,13 +2,154 @@ package dockerdeploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/omry/reploy/internal/deploy"
 )
+
+type appContainerObservationV1 struct {
+	ID         string
+	State      string // created, running, exited, absent or unknown
+	NameAbsent bool   // a miss during discovery cannot establish cleanup
+	ExitCode   string // empty if Docker did not report a valid exit
+	Err        error
+}
+
+func appContainerLabelsV1(owner deploy.AppInvocationV1) map[string]string {
+	return map[string]string{
+		"io.reploy.app.run":         owner.RunID,
+		"io.reploy.app.environment": owner.Environment,
+		"io.reploy.app.generation":  owner.GenerationReference,
+		"io.reploy.app.build":       owner.BuildIdentity,
+	}
+}
+
+// Inspect the Engine API on the same local socket as docker info. The CLI
+// flattens missing containers and other failures into the same exit status.
+func (engine *appEngineV1) inspect(owners []deploy.AppInvocationV1) ([]appContainerObservationV1, error) {
+	transport := &http.Transport{
+		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return dialLocalDockerEndpointV1(engine.ctx, engine.endpoint)
+		},
+		DisableCompression: true,
+	}
+	defer transport.CloseIdleConnections()
+	return engine.inspectBatch(owners, transport)
+}
+
+func (engine *appEngineV1) inspectBatch(owners []deploy.AppInvocationV1, client http.RoundTripper) ([]appContainerObservationV1, error) {
+	result := make([]appContainerObservationV1, len(owners))
+	for i, owner := range owners {
+		if err := engine.ctx.Err(); err != nil {
+			return nil, err
+		}
+		obs, err := engine.inspectOne(owner, client)
+		if err != nil {
+			obs = appContainerObservationV1{State: "unknown", Err: err}
+		}
+		result[i] = obs
+	}
+	// No result, including a 404, can escape a failed identity check.
+	if err := engine.confirm(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (engine *appEngineV1) inspectOne(owner deploy.AppInvocationV1, client http.RoundTripper) (appContainerObservationV1, error) {
+	var empty appContainerObservationV1
+	if owner.Endpoint != engine.endpoint || owner.DaemonID != engine.daemonID || owner.ContainerName == "" {
+		return empty, errAppOwnershipMismatchV1
+	}
+	labels := appContainerLabelsV1(owner)
+	for _, value := range labels {
+		if value == "" {
+			return empty, errAppOwnershipMismatchV1
+		}
+	}
+	target := owner.ContainerID
+	if target == "" {
+		target = owner.ContainerName
+	} else if id, err := parseDockerContainerIDV1(target); err != nil || id != target || id != strings.ToLower(id) {
+		return empty, errAppOwnershipMismatchV1
+	}
+	if target == "." || target == ".." || strings.ContainsAny(target, `/\`) {
+		return empty, errAppOwnershipMismatchV1
+	}
+	req := &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: "http", Host: "docker", Path: "/containers/" + target + "/json"},
+		Header: make(http.Header),
+	}
+	res, err := client.RoundTrip(req.WithContext(engine.ctx))
+	if err != nil {
+		return empty, fmt.Errorf("inspect app container: %w", err)
+	}
+	defer res.Body.Close()
+	const maxInspect = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxInspect+1))
+	if err != nil || len(body) > maxInspect {
+		return empty, errors.New("incomplete or oversized Docker inspection")
+	}
+	if res.StatusCode == http.StatusNotFound {
+		var missing struct{ Message string }
+		if json.Unmarshal(body, &missing) == nil && missing.Message == "No such container: "+target {
+			// A planned name can still appear later after a delayed create.
+			if owner.ContainerID == "" {
+				return appContainerObservationV1{State: "unknown", NameAbsent: true}, nil
+			}
+			return appContainerObservationV1{State: "absent"}, nil
+		}
+	}
+	var info struct {
+		ID, Name string
+		Config   struct{ Labels map[string]string }
+		State    struct {
+			Status   string
+			Running  *bool
+			ExitCode json.RawMessage
+		}
+	}
+	if res.StatusCode != http.StatusOK || json.Unmarshal(body, &info) != nil {
+		return empty, errors.New("Docker could not verify app container state")
+	}
+	id, err := parseDockerContainerIDV1(info.ID)
+	if err != nil || id != info.ID || id != strings.ToLower(id) ||
+		(owner.ContainerID != "" && id != owner.ContainerID) ||
+		(owner.ContainerID == "" && info.Name != "/"+owner.ContainerName) {
+		return empty, errAppOwnershipMismatchV1
+	}
+	for key, value := range labels {
+		if info.Config.Labels[key] != value {
+			return empty, errAppOwnershipMismatchV1
+		}
+	}
+	state := info.State
+	if state.Running == nil || (state.Status == "running") != *state.Running {
+		return empty, errors.New("inconsistent Docker process state")
+	}
+	obs := appContainerObservationV1{ID: id, State: state.Status}
+	switch state.Status {
+	case "created", "running":
+	case "exited":
+		var code *int
+		if json.Unmarshal(state.ExitCode, &code) == nil && code != nil {
+			obs.ExitCode, _ = deploy.FormatAppExitCodeV1(*code)
+		}
+	default:
+		return empty, errors.New("unrecognized Docker process state")
+	}
+	return obs, nil
+}
 
 type admittedTransientContainerBackendV1 struct {
 	acquire      func(context.Context, string) (*deploy.OperationLock, error)

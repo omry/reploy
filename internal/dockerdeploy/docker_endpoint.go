@@ -3,11 +3,15 @@ package dockerdeploy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const dockerContextHostFormatV1 = "{{.Endpoints.docker.Host}}"
@@ -16,6 +20,100 @@ const dockerContextTargetFormatV1 = "{{.Name}}\t{{.Endpoints.docker.Host}}"
 type verifiedDockerTargetV1 struct {
 	Endpoint string
 	Context  string
+}
+
+var errAppOwnershipMismatchV1 = errors.New("app container ownership mismatch")
+
+// One request or settlement phase owns this binding. Multiple inspections of
+// the same endpoint share the initial probe and the caller's absolute deadline.
+type appEngineV1 struct {
+	ctx      context.Context
+	endpoint string
+	daemonID string
+	run      commandRunner
+}
+
+// Resolve before create. Only the endpoint and ID survive preflight.
+func resolveAppEngineV1(ctx context.Context, spec CommandSpec, timeout time.Duration) (string, string, error) {
+	probe, cancel := context.WithTimeout(ctx, effectiveDockerPreflightTimeout(timeout))
+	defer cancel()
+	endpoint, err := verifiedLocalDockerEndpointV1(probe, spec, timeout)
+	if err != nil {
+		return "", "", err
+	}
+	// The identity probe uses the executable, directory and environment that
+	// selected the endpoint. The pin from openAppEngineV1 comes last and wins.
+	run := func(command CommandSpec, options RunOptions) error {
+		command.Name, command.Dir = spec.Name, spec.Dir
+		if command.Name == "" {
+			command.Name = "docker"
+		}
+		command.Env = append(slices.Clone(spec.Env), command.Env...)
+		return runCommandWithoutDockerPreflight(command, options)
+	}
+	engine, err := openAppEngineV1(probe, endpoint, run)
+	if err != nil {
+		return "", "", err
+	}
+	return endpoint, engine.daemonID, nil
+}
+
+func openAppEngineV1(ctx context.Context, endpoint string, run commandRunner) (*appEngineV1, error) {
+	if _, bounded := ctx.Deadline(); !bounded {
+		return nil, errors.New("app engine observations require a deadline")
+	}
+	// The CLI and the local API dialer must address the same path. A URL
+	// escape, query or fragment can otherwise change the dialer's path.
+	if (!strings.HasPrefix(endpoint, "unix:///") && !strings.HasPrefix(endpoint, "npipe:////./pipe/")) ||
+		strings.ContainsAny(endpoint, "%?#") || strings.TrimSpace(endpoint) != endpoint {
+		return nil, errors.New("app container requires a local Docker socket or named pipe")
+	}
+	pinned, err := commandRunnerForPinnedDockerEndpointV1(endpoint, run)
+	if err != nil {
+		return nil, err
+	}
+	engine := &appEngineV1{ctx: ctx, endpoint: endpoint, run: pinned}
+	engine.daemonID, err = engine.identity()
+	if err != nil {
+		return nil, err
+	}
+	return engine, nil
+}
+
+func (engine *appEngineV1) identity() (string, error) {
+	if err := engine.ctx.Err(); err != nil {
+		return "", err
+	}
+	output := newBoundedPortableToolProbeOutput(1026, nil)
+	cmd := CommandSpec{Name: "docker", Args: []string{"info", "--format", "{{.ID}}"}}
+	err := engine.run(cmd, RunOptions{Context: engine.ctx, Stdout: output, Stderr: io.Discard})
+	if cause := engine.ctx.Err(); cause != nil {
+		return "", cause
+	}
+	if err != nil {
+		return "", fmt.Errorf("query Docker daemon identity: %w", err)
+	}
+	id, newline := strings.CutSuffix(output.content.String(), "\n")
+	if newline {
+		id = strings.TrimSuffix(id, "\r")
+	}
+	if output.Truncated() || len(id) == 0 || len(id) > 1024 || !utf8.ValidString(id) ||
+		strings.TrimSpace(id) != id || strings.HasPrefix(id, "-") || id == "<no value>" ||
+		strings.IndexFunc(id, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return "", errors.New("Docker did not return a usable daemon ID")
+	}
+	return id, nil
+}
+
+func (engine *appEngineV1) confirm() error {
+	id, err := engine.identity()
+	if err != nil {
+		return err
+	}
+	if id != engine.daemonID {
+		return errAppOwnershipMismatchV1
+	}
+	return nil
 }
 
 func requireDefaultLocalDockerEndpointV1(ctx context.Context) error {
