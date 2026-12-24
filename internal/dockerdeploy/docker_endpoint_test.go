@@ -2,11 +2,18 @@ package dockerdeploy
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/omry/reploy/internal/deploy"
 )
 
 func TestLocalDockerEndpointV1(t *testing.T) {
@@ -148,5 +155,212 @@ func TestRequireDefaultLocalDockerEndpointV1RevalidatesActiveContext(t *testing.
 	err := requireDefaultLocalDockerEndpointV1(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "remote Docker endpoint") {
 		t.Fatalf("changed active context was not rejected: %v", err)
+	}
+}
+
+func TestAppEngineV1PinsRequestAndSharesDeadline(t *testing.T) {
+	t.Setenv("DOCKER_CONTEXT", "other")
+	t.Setenv("DOCKER_HOST", "tcp://other:2376")
+	for _, endpoint := range []string{"unix:///run/docker.sock", "npipe:////./pipe/dockerDesktopLinuxEngine"} {
+		t.Run(endpoint, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			calls := 0
+			run := func(spec CommandSpec, opts RunOptions) error {
+				calls++
+				if !pinnedDockerEndpointV1(spec) || commandEnvironmentValueV1(spec, "DOCKER_HOST") != endpoint ||
+					spec.Name != "docker" || strings.Join(spec.Args, " ") != "info --format {{.ID}}" || opts.Context != ctx {
+					t.Fatalf("unexpected probe %+v, context %v", spec, opts.Context)
+				}
+				_, err := opts.Stdout.Write([]byte("daemon-one\r\n"))
+				return err
+			}
+			e, err := openAppEngineV1(ctx, endpoint, run)
+			if err != nil || e.daemonID != "daemon-one" {
+				t.Fatalf("open: %v, %v", e, err)
+			}
+			if err := e.confirm(); err != nil || calls != 2 {
+				t.Fatalf("confirm: %v, calls %d", err, calls)
+			}
+			cancel()
+			if err := e.confirm(); err != context.Canceled || calls != 2 {
+				t.Fatalf("canceled probe: %v, calls %d", err, calls)
+			}
+		})
+	}
+}
+
+func TestResolveAppEngineV1ProbesThroughCallerExecutable(t *testing.T) {
+	selectedDir := t.TempDir()
+	failingDir := t.TempDir()
+	workDir := t.TempDir()
+	logPath := filepath.Join(selectedDir, "calls.log")
+	endpoint := "unix:///run/selected.sock"
+	if runtime.GOOS == "windows" {
+		endpoint = "npipe:////./pipe/selected"
+	}
+	writeFakeCommand(t, failingDir, "docker", "#!/bin/sh\nexit 42\n", "@echo off\r\nexit /b 42\r\n")
+	dockerPath := writeFakeCommand(
+		t,
+		selectedDir,
+		"docker",
+		"#!/bin/sh\n"+
+			"printf 'argv=%s\\n' \"$*\" >> \"$DOCKER_CALL_LOG\"\n"+
+			"printf 'env=%s|%s|%s\\n' \"$DOCKER_HOST\" \"$DOCKER_CONTEXT\" \"$DOCKER_CALLER_MARK\" >> \"$DOCKER_CALL_LOG\"\n"+
+			"pwd >> \"$DOCKER_CALL_LOG\"\n"+
+			"case \"$1\" in context) printf '%s\\n' \"$DOCKER_CONTEXT_ENDPOINT\";; *) printf 'daemon-one\\n';; esac\n",
+		"@echo off\r\n"+
+			"echo argv=%*>> \"%DOCKER_CALL_LOG%\"\r\n"+
+			"echo env=%DOCKER_HOST%^|%DOCKER_CONTEXT%^|%DOCKER_CALLER_MARK%>> \"%DOCKER_CALL_LOG%\"\r\n"+
+			"cd >> \"%DOCKER_CALL_LOG%\"\r\n"+
+			"if \"%1\"==\"context\" (echo %DOCKER_CONTEXT_ENDPOINT%) else (echo daemon-one)\r\n",
+	)
+	// A docker on PATH must not serve either command.
+	t.Setenv("PATH", failingDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	env := make([]string, 0, 8)
+	env = append(env,
+		"DOCKER_HOST=tcp://caller.example:2376",
+		"DOCKER_CONTEXT=caller-context",
+		"DOCKER_CALLER_MARK=reached",
+		"DOCKER_CALL_LOG="+logPath,
+		"DOCKER_CONTEXT_ENDPOINT="+endpoint,
+	)
+	spec := CommandSpec{Name: dockerPath, Dir: workDir, Env: env}
+	want := CommandSpec{Name: spec.Name, Dir: spec.Dir, Env: slices.Clone(env)}
+
+	gotEndpoint, daemonID, err := resolveAppEngineV1(t.Context(), spec, time.Second)
+	if err != nil || gotEndpoint != endpoint || daemonID != "daemon-one" {
+		t.Fatalf("resolve = %q, %q, %v", gotEndpoint, daemonID, err)
+	}
+	content, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(string(content)), "\r", ""), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("selected executable calls = %q", content)
+	}
+	wantDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index, wantCall := range []struct{ argv, env string }{
+		{"argv=context inspect", "env=tcp://caller.example:2376|caller-context|reached"},
+		{"argv=info --format {{.ID}}", "env=" + endpoint + "||reached"},
+	} {
+		call := lines[index*3:][:3]
+		gotDir, err := filepath.EvalSymlinks(call[2])
+		if err != nil || gotDir != wantDir {
+			t.Fatalf("call %d directory = %q, want %q (%v)", index, call[2], wantDir, err)
+		}
+		if !strings.HasPrefix(call[0], wantCall.argv) || call[1] != wantCall.env {
+			t.Fatalf("call %d = %q, want %s ... %s", index, call, wantCall.argv, wantCall.env)
+		}
+	}
+	if !reflect.DeepEqual(spec, want) || !slices.Equal(env[:cap(env)], append(slices.Clone(want.Env), "", "", "")) {
+		t.Fatalf("caller command changed: %+v, backing %q", spec, env[:cap(env)])
+	}
+}
+
+func TestAppEngineV1RefusesUnverifiedBinding(t *testing.T) {
+	const local = "unix:///run/docker.sock"
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	unexpected := func(CommandSpec, RunOptions) error {
+		t.Fatal("unexpected Docker probe")
+		return nil
+	}
+	for _, endpoint := range []string{"", "tcp://localhost:2376", "npipe:////other/pipe/docker_engine", "unix:///tmp/a%20b"} {
+		if _, err := openAppEngineV1(ctx, endpoint, unexpected); err == nil {
+			t.Fatalf("accepted endpoint %q", endpoint)
+		}
+	}
+	if _, err := openAppEngineV1(t.Context(), local, unexpected); err == nil {
+		t.Fatal("accepted unbounded request")
+	}
+	spec := CommandSpec{Name: "docker", Env: []string{"DOCKER_CONTEXT=", "DOCKER_HOST=ssh://other"}}
+	if endpoint, id, err := resolveAppEngineV1(ctx, spec, time.Second); err == nil || endpoint != "" || id != "" {
+		t.Fatal("returned a binding for a remote endpoint")
+	}
+	for _, raw := range []string{"", "\n", " ", " daemon", "-flag", "<no value>\n", "a\x00b", "a\xff", "a\nb", "a\n\r\n", strings.Repeat("x", 1025), strings.Repeat("x", 20000)} {
+		run := func(_ CommandSpec, opts RunOptions) error {
+			_, err := opts.Stdout.Write([]byte(raw))
+			return err
+		}
+		if engine, err := openAppEngineV1(ctx, local, run); err == nil || engine != nil {
+			t.Fatalf("accepted malformed daemon ID of length %d", len(raw))
+		}
+	}
+}
+
+func TestAppEngineV1PinnedSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a Unix domain socket and shell")
+	}
+	dir, err := os.MkdirTemp("", "app-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "engine.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := appInspectionOwnerV1()
+	owner.Endpoint = "unix://" + path
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/containers/"+owner.ContainerID+"/json" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"No such container: ` + owner.ContainerID + `"}`))
+	})}
+	go server.Serve(listener)
+	defer server.Close()
+	writeFakeCommand(t, dir, "docker", `#!/bin/sh
+test "$DOCKER_HOST" = "$APP_TEST_SOCKET" && test -z "$DOCKER_CONTEXT" || exit 1
+test "$*" = 'info --format {{.ID}}' || exit 1
+echo daemon-one
+`, "")
+	t.Setenv("PATH", dir)
+	t.Setenv("APP_TEST_SOCKET", owner.Endpoint)
+	t.Setenv("DOCKER_CONTEXT", "foreign")
+	t.Setenv("DOCKER_HOST", "unix:///other")
+	spec := CommandSpec{Name: "docker", Env: []string{"DOCKER_CONTEXT=", "DOCKER_HOST=" + owner.Endpoint}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ep, id, err := resolveAppEngineV1(ctx, spec, time.Second)
+	if err != nil || ep != owner.Endpoint || id != owner.DaemonID {
+		t.Fatalf("resolve %q %q %v", ep, id, err)
+	}
+	engine, err := openAppEngineV1(ctx, ep, runCommandWithoutDockerPreflight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err := engine.inspect([]deploy.AppInvocationV1{owner})
+	if err != nil || len(obs) != 1 || obs[0].State != "absent" || obs[0].Err != nil {
+		t.Fatalf("inspect %+v, %v", obs, err)
+	}
+	t.Setenv("APP_TEST_SOCKET", "unavailable")
+	if ep, id, err := resolveAppEngineV1(ctx, spec, time.Second); err == nil || ep != "" || id != "" {
+		t.Fatal("accepted failed identity preflight")
+	}
+}
+
+func TestAppEngineV1ProbeCanceledDuringResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	const ep = "unix:///run/docker.sock"
+	if _, err := openAppEngineV1(ctx, ep, nil); err == nil {
+		t.Fatal("accepted nil runner")
+	}
+	got, err := openAppEngineV1(ctx, ep, func(_ CommandSpec, o RunOptions) error {
+		_, _ = o.Stdout.Write([]byte("daemon-one"))
+		cancel()
+		return nil
+	})
+	if got != nil || err != context.Canceled {
+		t.Fatalf("late probe returned %v %v", got, err)
 	}
 }

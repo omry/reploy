@@ -3,7 +3,9 @@ package dockerdeploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -406,5 +408,215 @@ func TestRunAdmittedTransientContainerV1CanceledBeforeCreateRemovesAdmission(t *
 	queue, found, err := inspection.ReadLiveRunQueueV1()
 	if err != nil || found || len(queue.Runs) != 0 {
 		t.Fatalf("queue after pre-create cancellation = %#v, found=%t, error=%v", queue, found, err)
+	}
+}
+
+type appInspectTransportV1 func(*http.Request) (*http.Response, error)
+
+func (f appInspectTransportV1) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func appInspectionOwnerV1() deploy.AppInvocationV1 {
+	return deploy.AppInvocationV1{
+		RunID: "run-0000000000000001", Environment: "demo", GenerationReference: "g1",
+		BuildIdentity: "sha256:" + strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64),
+		ContainerName: "planned-app", Endpoint: "unix:///run/docker.sock", DaemonID: "daemon-one",
+	}
+}
+
+func appInspectReplyV1(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func TestAppEngineV1InspectsVerifiedBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	owner := appInspectionOwnerV1()
+	discovery := owner
+	discovery.ContainerID = ""
+	probes := 0
+	engine, err := openAppEngineV1(ctx, owner.Endpoint, func(_ CommandSpec, opts RunOptions) error {
+		probes++
+		_, err := io.WriteString(opts.Stdout, owner.DaemonID+"\n")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"Id":%q,"Name":"/planned-app","Config":{"Labels":{"io.reploy.app.run":%q,"io.reploy.app.environment":"demo","io.reploy.app.generation":"g1","io.reploy.app.build":%q}},"State":{"Status":"exited","Running":false,"ExitCode":27}}`, owner.ContainerID, owner.RunID, owner.BuildIdentity)
+	change := func(from, to string) string {
+		if !strings.Contains(body, from) {
+			t.Fatalf("missing test replacement %q", from)
+		}
+		return strings.Replace(body, from, to, 1)
+	}
+	exited := appContainerObservationV1{ID: owner.ContainerID, State: "exited", ExitCode: "27"}
+	unknownExit := appContainerObservationV1{ID: owner.ContainerID, State: "exited"}
+	mismatch := appContainerObservationV1{State: "unknown", Err: errAppOwnershipMismatchV1}
+	unverified := appContainerObservationV1{State: "unknown", Err: errors.New("any inspection error")}
+	cases := []struct {
+		name  string
+		input deploy.AppInvocationV1
+		code  int
+		reply string
+		want  appContainerObservationV1
+	}{
+		{"exact", owner, 200, body, exited},
+		{"discovery", discovery, 200, body, exited},
+		{"name mismatch", discovery, 200, change("/planned-app", "/other"), mismatch},
+		{"short ID", discovery, 200, change(owner.ContainerID, "bbbb"), mismatch},
+		{"upper case", discovery, 200, change(owner.ContainerID, strings.ToUpper(owner.ContainerID)), mismatch},
+		{"wrong ID", owner, 200, change(owner.ContainerID, strings.Repeat("c", 64)), mismatch},
+		{"created", owner, 200, change("exited", "created"), appContainerObservationV1{ID: owner.ContainerID, State: "created"}},
+		{"running", owner, 200, change(`"exited","Running":false`, `"running","Running":true`), appContainerObservationV1{ID: owner.ContainerID, State: "running"}},
+		{"contradiction", owner, 200, change("false", "true"), unverified},
+		{"unknown status", owner, 200, change("exited", "removing"), unverified},
+		{"no code", owner, 200, change(`,"ExitCode":27`, ""), unknownExit},
+		{"null code", owner, 200, change(":27", ":null"), unknownExit},
+		{"high code", owner, 200, change(":27", ":256"), unknownExit},
+		{"negative code", owner, 200, change(":27", ":-1"), unknownExit},
+		{"absent", owner, 404, `{"message":"No such container: ` + owner.ContainerID + `"}`, appContainerObservationV1{State: "absent"}},
+		{"uncertain create", discovery, 404, `{"message":"No such container: planned-app"}`, appContainerObservationV1{State: "unknown", NameAbsent: true}},
+		{"wrong missing target", owner, 404, `{"message":"No such container: other"}`, unverified},
+		{"daemon failure", discovery, 500, `{"message":"No such container: planned-app"}`, unverified},
+		{"bad json", owner, 200, body + "{}", unverified},
+		{"oversize", owner, 200, body + strings.Repeat(" ", 4<<20), unverified},
+	}
+	owners := make([]deploy.AppInvocationV1, len(cases))
+	for i, c := range cases {
+		owners[i] = c.input
+	}
+	calls := 0
+	client := appInspectTransportV1(func(r *http.Request) (*http.Response, error) {
+		c := cases[calls]
+		calls++
+		target := c.input.ContainerID
+		if target == "" {
+			target = c.input.ContainerName
+		}
+		if r.Context() != ctx || r.Method != "GET" || r.URL.Path != "/containers/"+target+"/json" {
+			t.Fatalf("wrong inspection for %s: %v", c.name, r)
+		}
+		return appInspectReplyV1(c.code, c.reply), nil
+	})
+	got, err := engine.inspectBatch(owners, client)
+	if err != nil || len(got) != len(cases) || calls != len(cases) || probes != 2 {
+		t.Fatalf("batch: %v, calls %d probes %d", err, calls, probes)
+	}
+	for i, c := range cases {
+		actual := got[i]
+		if c.want.Err == unverified.Err && actual.Err != nil && !errors.Is(actual.Err, errAppOwnershipMismatchV1) {
+			actual.Err = unverified.Err
+		}
+		if actual != c.want {
+			t.Errorf("%s: got %+v, want %+v", c.name, actual, c.want)
+		}
+	}
+	for key := range appContainerLabelsV1(owner) {
+		bad := change(key, "foreign")
+		obs, err := engine.inspectBatch([]deploy.AppInvocationV1{owner}, appInspectTransportV1(func(*http.Request) (*http.Response, error) { return appInspectReplyV1(200, bad), nil }))
+		if err != nil || obs[0] != mismatch {
+			t.Errorf("accepted missing %s: %+v, %v", key, obs, err)
+		}
+	}
+}
+
+func TestAppEngineV1InvalidatesUnconfirmedAbsence(t *testing.T) {
+	owner := appInspectionOwnerV1()
+	for _, mode := range []string{"changed", "unavailable", "empty", "deadline", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			probes := 0
+			engine, err := openAppEngineV1(ctx, owner.Endpoint, func(_ CommandSpec, o RunOptions) error {
+				probes++
+				if probes == 1 {
+					_, err := io.WriteString(o.Stdout, owner.DaemonID)
+					return err
+				}
+				switch mode {
+				case "changed":
+					_, _ = io.WriteString(o.Stdout, "other")
+				case "unavailable":
+					return errors.New("engine unavailable")
+				case "deadline":
+					return context.DeadlineExceeded
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch, err := engine.inspectBatch([]deploy.AppInvocationV1{owner}, appInspectTransportV1(func(*http.Request) (*http.Response, error) {
+				if mode == "canceled" {
+					cancel()
+				}
+				return appInspectReplyV1(404, `{"message":"No such container: `+owner.ContainerID+`"}`), nil
+			}))
+			if batch != nil || err == nil {
+				t.Fatalf("unverified result %+v, %v", batch, err)
+			}
+			if mode == "changed" && !errors.Is(err, errAppOwnershipMismatchV1) || mode == "deadline" && !errors.Is(err, context.DeadlineExceeded) || mode == "canceled" && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestAppEngineV1RejectsMismatchedOwnersBeforeInspect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	owner := appInspectionOwnerV1()
+	engine, err := openAppEngineV1(ctx, owner.Endpoint, func(_ CommandSpec, o RunOptions) error {
+		_, err := io.WriteString(o.Stdout, owner.DaemonID)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := []deploy.AppInvocationV1{owner, owner, owner, owner, owner}
+	owners[0].DaemonID = "stale"
+	owners[1].Endpoint = "unix:///other"
+	owners[2].ContainerID = "short"
+	owners[3].RunID = ""
+	owners[4].ContainerID = ""
+	owners[4].ContainerName = "../foreign"
+	batch, err := engine.inspectBatch(owners, appInspectTransportV1(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unexpected inspect")
+		return nil, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, obs := range batch {
+		if obs.State != "unknown" || obs.ID != "" || !errors.Is(obs.Err, errAppOwnershipMismatchV1) {
+			t.Fatalf("bad mismatch %+v", obs)
+		}
+	}
+}
+
+func TestAppEngineV1DeadlineCoversInspection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	owner := appInspectionOwnerV1()
+	calls := 0
+	engine, err := openAppEngineV1(ctx, owner.Endpoint, func(_ CommandSpec, o RunOptions) error {
+		calls++
+		_, err := io.WriteString(o.Stdout, owner.DaemonID)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := engine.inspectBatch([]deploy.AppInvocationV1{owner, owner}, appInspectTransportV1(func(r *http.Request) (*http.Response, error) {
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-time.After(2 * time.Second):
+			t.Fatal("inspection lost the request deadline")
+			return nil, nil
+		}
+	}))
+	if got != nil || !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
+		t.Fatalf("got %+v %v, probes=%d", got, err, calls)
 	}
 }
