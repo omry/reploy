@@ -34,6 +34,7 @@ type CommandSpec struct {
 type RunOptions struct {
 	workloadLifecycle      *workloadLifecycleV1
 	gracefulCancellation   bool
+	waitDelay              time.Duration
 	Context                context.Context
 	Stdin                  io.Reader
 	Stdout                 io.Writer
@@ -217,6 +218,7 @@ func runCommandRaw(spec CommandSpec, options RunOptions) (resultErr error) {
 	}
 	command := exec.CommandContext(ctx, spec.Name, spec.Args...)
 	command.Dir = spec.Dir
+	command.WaitDelay = options.waitDelay
 	if dockerCommandExecutableV1(spec.Name) {
 		command.Env = append(append(os.Environ(), "DOCKER_BUILDKIT=1"), spec.Env...)
 	} else if len(spec.Env) > 0 {
@@ -332,6 +334,7 @@ func checkDockerResponsive(ctx context.Context, spec CommandSpec, timeout time.D
 
 	command := exec.CommandContext(preflightCtx, spec.Name, "version", "--format", "{{.Server.Version}}")
 	command.Dir = spec.Dir
+	command.WaitDelay = dockerProbeWaitDelayV1
 	command.Env = append(append(os.Environ(), "DOCKER_BUILDKIT=1"), spec.Env...)
 	var output bytes.Buffer
 	command.Stdout = &output

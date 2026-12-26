@@ -22,7 +22,15 @@ type verifiedDockerTargetV1 struct {
 	Context  string
 }
 
-var errAppOwnershipMismatchV1 = errors.New("app container ownership mismatch")
+// A docker wrapper's child can keep the output open after the wrapper is
+// killed. This bounds how long a probe or an app stop or remove command then
+// outlives its deadline.
+const dockerProbeWaitDelayV1 = 250 * time.Millisecond
+
+var (
+	errAppOwnershipMismatchV1 = errors.New("app container ownership mismatch")
+	errAppEngineUnreachableV1 = errors.New("Docker engine is unreachable")
+)
 
 // One request or settlement phase owns this binding. Multiple inspections of
 // the same endpoint share the initial probe and the caller's absolute deadline.
@@ -86,12 +94,12 @@ func (engine *appEngineV1) identity() (string, error) {
 	}
 	output := newBoundedPortableToolProbeOutput(1026, nil)
 	cmd := CommandSpec{Name: "docker", Args: []string{"info", "--format", "{{.ID}}"}}
-	err := engine.run(cmd, RunOptions{Context: engine.ctx, Stdout: output, Stderr: io.Discard})
+	err := engine.run(cmd, RunOptions{Context: engine.ctx, Stdout: output, Stderr: io.Discard, waitDelay: dockerProbeWaitDelayV1})
 	if cause := engine.ctx.Err(); cause != nil {
 		return "", cause
 	}
 	if err != nil {
-		return "", fmt.Errorf("query Docker daemon identity: %w", err)
+		return "", fmt.Errorf("%w: query Docker daemon identity: %w", errAppEngineUnreachableV1, err)
 	}
 	id, newline := strings.CutSuffix(output.content.String(), "\n")
 	if newline {
@@ -206,6 +214,7 @@ func inspectDockerContextEndpointV1(ctx context.Context, spec CommandSpec, timeo
 	}
 	command := exec.CommandContext(probeCtx, spec.Name, args...)
 	command.Dir = spec.Dir
+	command.WaitDelay = dockerProbeWaitDelayV1
 	// Docker parses this ambient variable even for context inspection.
 	command.Env = append(append(os.Environ(), "DOCKER_BUILDKIT=1"), spec.Env...)
 	var stdout bytes.Buffer
@@ -237,6 +246,7 @@ func inspectDockerContextTargetV1(ctx context.Context, spec CommandSpec, timeout
 	}
 	command := exec.CommandContext(probeCtx, spec.Name, args...)
 	command.Dir = spec.Dir
+	command.WaitDelay = dockerProbeWaitDelayV1
 	// Docker parses this ambient variable even for context inspection.
 	command.Env = append(append(os.Environ(), "DOCKER_BUILDKIT=1"), spec.Env...)
 	var stdout bytes.Buffer

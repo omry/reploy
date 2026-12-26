@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -120,10 +121,134 @@ func recoverLiveRunQueueWithinV1(
 			)
 		}
 	}
+	// Unresolved apps do not block admission, but unresolved sessions do. Apps
+	// therefore use only the time that the other cleanup leaves.
+	if len(queue.AppInvocations) != 0 {
+		if err := recoverAppInvocationsV1(cleanupContext, operation, notice, removeContainer); err != nil {
+			return deploy.LiveRunRecoveryV1{}, err
+		}
+	}
 	if controlledSessionCleanupErr != nil {
 		return recovery, fmt.Errorf("controlled-session recovery remains incomplete: %w", controlledSessionCleanupErr)
 	}
 	return recovery, nil
+}
+
+// recoverAppInvocationsV1 settles every ordinary app run whose client no
+// longer holds its lease, with or without a scheduling row. Work that needs no
+// engine goes first so an unavailable engine cannot hold it back. Engine
+// failures keep the run for the next mutating command.
+func recoverAppInvocationsV1(ctx context.Context, operation *deploy.OperationLock, notice io.Writer, run commandRunner) error {
+	snapshot, err := operation.ReadAppRunSnapshotV1()
+	if err != nil {
+		return err
+	}
+	boot, err := deploy.CurrentBootSessionIDV1()
+	if err != nil {
+		return err
+	}
+	if notice == nil {
+		notice = io.Discard
+	}
+	pruneNeeded := false
+	var remaining []deploy.AppInvocationV1
+	for _, owner := range snapshot.Queue.AppInvocations {
+		if snapshot.Leases[owner.RunID] == deploy.QueueEntryLeaseHeldV1 {
+			continue
+		}
+		reasons := lostAppRunReasonsV1(owner, boot)
+		next, ready := finishAppRunWithoutEngineV1(owner, reasons)
+		if !ready {
+			remaining = append(remaining, owner)
+			continue
+		}
+		if owner.RetentionAt == "" {
+			if _, err := operation.RecordAppInvocationV1(next); err != nil {
+				return err
+			}
+		}
+		if _, err := operation.SettleAppInvocationV1(owner.RunID); err != nil {
+			return err
+		}
+		pruneNeeded = true
+	}
+	// exec.Cmd starts its output wait when the context expires. Ending the
+	// engine work early keeps that wait inside the shared deadline.
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-dockerProbeWaitDelayV1))
+		defer cancel()
+	}
+	type engineResult struct {
+		engine *appEngineV1
+		err    error
+	}
+	engines := map[string]engineResult{}
+	for _, owner := range remaining {
+		if err := ctx.Err(); err != nil {
+			fmt.Fprintf(notice, "warning: deferred remaining recovered app cleanup: %v\n", err)
+			break
+		}
+		opened, found := engines[owner.Endpoint]
+		if !found {
+			opened.engine, opened.err = openAppEngineV1(ctx, owner.Endpoint, run)
+			engines[owner.Endpoint] = opened
+		}
+		reasons := lostAppRunReasonsV1(owner, boot)
+		result, deferred := owner, opened.err
+		if deferred == nil {
+			result, deferred, err = settleAppContainerV1(operation, opened.engine, owner, reasons...)
+		} else {
+			result.ReasonCodes = append(reasons, appDeferralReasonsV1(deferred)...)
+			result, err = operation.RecordAppInvocationV1(result)
+		}
+		if err != nil {
+			return err
+		}
+		pruneNeeded = pruneNeeded || deferred == nil
+		if result.ControlIntent != owner.ControlIntent && result.Started == deploy.AppRunStartedYesV1 {
+			fmt.Fprintf(notice, "warning: stopping app %q (%s): its owning Reploy client exited\n", owner.CommandName, owner.RunID)
+		}
+		// Waiting commands retry many times per second, so report each reason once.
+		if deferred != nil && !slices.Equal(result.ReasonCodes, owner.ReasonCodes) {
+			fmt.Fprintf(notice, "warning: deferred cleanup of recovered app %q (%s): %v\n", owner.CommandName, owner.RunID, deferred)
+		}
+	}
+	if pruneNeeded {
+		if err := operation.PruneRunHistoryV1(); err != nil {
+			fmt.Fprintf(notice, "warning: deferred run history cleanup: %v\n", err)
+		}
+	}
+	return nil
+}
+
+func lostAppRunReasonsV1(owner deploy.AppInvocationV1, boot string) []string {
+	reasons := []string{"client-lease-lost"}
+	if owner.BootSession != boot {
+		reasons = append(reasons, "prior-boot-session")
+	}
+	return reasons
+}
+
+// finishAppRunWithoutEngineV1 completes a lost run that has no container left
+// to control. A committed abandonment never touches the engine, even if a
+// matching container appears later.
+func finishAppRunWithoutEngineV1(owner deploy.AppInvocationV1, reasons []string) (deploy.AppInvocationV1, bool) {
+	if owner.ControlIntent == deploy.AppRunIntentAbandonV1 {
+		owner.Phase, owner.TerminalCause = deploy.AppRunPhaseAbandonedV1, deploy.AppRunCauseAbandonedUnverifiedV1
+		owner.CleanupState = deploy.AppRunCleanupUnknownV1
+		return owner, true
+	}
+	switch owner.Phase {
+	case deploy.AppRunPhaseAdmittingV1, deploy.AppRunPhaseWaitingV1:
+		owner.Phase, owner.TerminalCause = deploy.AppRunPhaseCanceledV1, deploy.AppRunCauseCanceledV1
+		owner.ReasonCodes = append(reasons, "canceled-before-create")
+		return owner, true
+	case deploy.AppRunPhaseExitedV1, deploy.AppRunPhaseStoppedV1, deploy.AppRunPhaseCanceledV1:
+		return owner, owner.CleanupState == deploy.AppRunCleanupVerifiedAbsentV1 ||
+			owner.CleanupState == deploy.AppRunCleanupNotNeededV1
+	}
+	return owner, false
 }
 
 func cleanupControlledSessionRecoveryV1(

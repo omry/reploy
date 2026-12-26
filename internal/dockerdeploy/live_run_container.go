@@ -21,6 +21,7 @@ type appContainerObservationV1 struct {
 	State      string // created, running, exited, absent or unknown
 	NameAbsent bool   // a miss during discovery cannot establish cleanup
 	ExitCode   string // empty if Docker did not report a valid exit
+	FinishedAt string // empty if Docker did not report a valid time
 	Err        error
 }
 
@@ -92,7 +93,7 @@ func (engine *appEngineV1) inspectOne(owner deploy.AppInvocationV1, client http.
 	}
 	res, err := client.RoundTrip(req.WithContext(engine.ctx))
 	if err != nil {
-		return empty, fmt.Errorf("inspect app container: %w", err)
+		return empty, fmt.Errorf("%w: inspect app container: %w", errAppEngineUnreachableV1, err)
 	}
 	defer res.Body.Close()
 	const maxInspect = 4 << 20
@@ -114,9 +115,10 @@ func (engine *appEngineV1) inspectOne(owner deploy.AppInvocationV1, client http.
 		ID, Name string
 		Config   struct{ Labels map[string]string }
 		State    struct {
-			Status   string
-			Running  *bool
-			ExitCode json.RawMessage
+			Status     string
+			Running    *bool
+			ExitCode   json.RawMessage
+			FinishedAt string
 		}
 	}
 	if res.StatusCode != http.StatusOK || json.Unmarshal(body, &info) != nil {
@@ -145,10 +147,155 @@ func (engine *appEngineV1) inspectOne(owner deploy.AppInvocationV1, client http.
 		if json.Unmarshal(state.ExitCode, &code) == nil && code != nil {
 			obs.ExitCode, _ = deploy.FormatAppExitCodeV1(*code)
 		}
+		// Docker reports year 1 when it has no finish time.
+		if at, err := time.Parse(time.RFC3339Nano, state.FinishedAt); err == nil && at.Year() > 1 {
+			obs.FinishedAt = at.UTC().Truncate(time.Second).Format(time.RFC3339)
+		}
 	default:
 		return empty, errors.New("unrecognized Docker process state")
 	}
 	return obs, nil
+}
+
+// Docker did not return an ID and the planned name is missing. The daemon can
+// still finish that create, so the run stays unresolved.
+var errAppCreateUncertainV1 = errors.New("container creation has an unknown outcome")
+
+func (engine *appEngineV1) observe(owner deploy.AppInvocationV1) (appContainerObservationV1, error) {
+	batch, err := engine.inspect([]deploy.AppInvocationV1{owner})
+	if err != nil {
+		return appContainerObservationV1{}, err
+	}
+	if batch[0].NameAbsent {
+		return batch[0], errAppCreateUncertainV1
+	}
+	return batch[0], batch[0].Err
+}
+
+// settleAppContainerV1 stops, removes and retires one run's container. It
+// commits intent before control, results before removal and verified absence
+// before history, so a retry continues from any interrupted step. The caller
+// holds the operation lock and has established that it may end this run.
+//
+// It returns the last recorded facts. deferred reports engine work that remains
+// for a later attempt. err reports that local state could not be read or written.
+func settleAppContainerV1(operation *deploy.OperationLock, engine *appEngineV1, owner deploy.AppInvocationV1, reasons ...string) (result deploy.AppInvocationV1, deferred error, err error) {
+	record := func(change func(*deploy.AppInvocationV1)) error {
+		next := owner
+		next.ReasonCodes = append([]string(nil), reasons...)
+		change(&next)
+		recorded, err := operation.RecordAppInvocationV1(next)
+		if err == nil {
+			owner = recorded
+		}
+		return err
+	}
+	retain := func(cause error) (deploy.AppInvocationV1, error, error) {
+		err := record(func(next *deploy.AppInvocationV1) {
+			next.ReasonCodes = append(next.ReasonCodes, appDeferralReasonsV1(cause)...)
+		})
+		return owner, cause, err
+	}
+	obs, observeErr := engine.observe(owner)
+	if observeErr != nil {
+		return retain(observeErr)
+	}
+	if obs.State == "created" || obs.State == "running" {
+		if err := record(func(next *deploy.AppInvocationV1) {
+			next.ContainerID, next.CleanupState = obs.ID, deploy.AppRunCleanupPendingV1
+			next.ControlIntent = deploy.AppRunIntentStopV1
+			if obs.State == "running" {
+				next.Started = deploy.AppRunStartedYesV1
+				if next.Phase != deploy.AppRunPhaseRunningV1 {
+					// Terminal removal forbids moving a run toward start.
+					next.Phase = deploy.AppRunPhaseUnknownV1
+				}
+			}
+		}); err != nil {
+			return owner, nil, err
+		}
+		if obs.State == "running" {
+			// No grace period: recovery shares two seconds among all runs.
+			stopErr := engine.run(CommandSpec{Name: "docker", Args: []string{"container", "stop", "-t", "0", owner.ContainerID}},
+				RunOptions{Context: engine.ctx, waitDelay: dockerProbeWaitDelayV1})
+			if obs, observeErr = engine.observe(owner); observeErr != nil {
+				return retain(observeErr)
+			}
+			if obs.State == "running" {
+				return retain(errors.Join(errors.New("container is still running after stop"), stopErr))
+			}
+		}
+	}
+	if obs.State != "absent" {
+		if err := record(func(next *deploy.AppInvocationV1) {
+			finishAppRunV1(next, obs)
+			next.CleanupState = deploy.AppRunCleanupPendingV1
+		}); err != nil {
+			return owner, nil, err
+		}
+		removeErr := engine.run(TemporaryContainerCleanupCommand(owner.ContainerID),
+			RunOptions{Context: engine.ctx, waitDelay: dockerProbeWaitDelayV1})
+		if obs, observeErr = engine.observe(owner); observeErr != nil {
+			return retain(observeErr)
+		}
+		if obs.State != "absent" {
+			err := record(func(next *deploy.AppInvocationV1) {
+				next.CleanupState = deploy.AppRunCleanupFailedV1
+				next.ReasonCodes = append(next.ReasonCodes, "container-cleanup-failed")
+			})
+			return owner, errors.Join(errors.New("container still exists after removal"), removeErr), err
+		}
+	}
+	if err := record(func(next *deploy.AppInvocationV1) {
+		finishAppRunV1(next, obs)
+		next.CleanupState = deploy.AppRunCleanupVerifiedAbsentV1
+	}); err != nil {
+		return owner, nil, err
+	}
+	_, err = operation.SettleAppInvocationV1(owner.RunID)
+	return owner, nil, err
+}
+
+// finishAppRunV1 adds the terminal facts that obs supports. Without a control
+// intent the cause stays unknown: an exit alone does not show who ended it.
+func finishAppRunV1(next *deploy.AppInvocationV1, obs appContainerObservationV1) {
+	if obs.State == "exited" {
+		next.ContainerID, next.Started = obs.ID, deploy.AppRunStartedYesV1
+		if obs.ExitCode != "" {
+			next.ExitCode = obs.ExitCode
+		}
+		if obs.FinishedAt != "" {
+			next.FinishedAt = obs.FinishedAt
+		}
+	}
+	switch next.Phase {
+	case deploy.AppRunPhaseExitedV1, deploy.AppRunPhaseStoppedV1, deploy.AppRunPhaseCanceledV1:
+	default:
+		next.Phase = deploy.AppRunPhaseExitedV1
+		switch next.ControlIntent {
+		case deploy.AppRunIntentStopV1:
+			next.Phase, next.TerminalCause = deploy.AppRunPhaseStoppedV1, deploy.AppRunCauseStoppedV1
+		case deploy.AppRunIntentCancelV1:
+			next.Phase, next.TerminalCause = deploy.AppRunPhaseStoppedV1, deploy.AppRunCauseCanceledV1
+		}
+	}
+	if next.ExitCode == "" && next.Started != deploy.AppRunStartedNoV1 {
+		next.ReasonCodes = append(next.ReasonCodes, "exit-unobserved")
+	}
+}
+
+func appDeferralReasonsV1(err error) []string {
+	switch {
+	case errors.Is(err, errAppOwnershipMismatchV1):
+		return []string{"ownership-mismatch"}
+	case errors.Is(err, errAppCreateUncertainV1):
+		return []string{"uncertain-create"}
+	case errors.Is(err, context.DeadlineExceeded):
+		return []string{"engine-timeout"}
+	case errors.Is(err, errAppEngineUnreachableV1):
+		return []string{"engine-unreachable"}
+	}
+	return nil
 }
 
 type admittedTransientContainerBackendV1 struct {

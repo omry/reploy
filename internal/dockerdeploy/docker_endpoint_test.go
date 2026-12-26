@@ -262,6 +262,26 @@ func TestResolveAppEngineV1ProbesThroughCallerExecutable(t *testing.T) {
 	}
 }
 
+func TestDockerProbesBoundForkingWrapper(t *testing.T) {
+	spec := CommandSpec{Name: writeFakeCommand(t, t.TempDir(), "docker", "#!/bin/sh\nsleep 8\necho late\n", "@echo off\r\nping -n 9 127.0.0.1\r\n")}
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "")
+	const timeout = 200 * time.Millisecond
+	pinned := spec
+	pinned.Env = []string{"DOCKER_HOST=unix:///run/docker.sock"}
+	for name, probe := range map[string]func() error{
+		"endpoint":  func() error { _, _, err := resolveAppEngineV1(t.Context(), spec, timeout); return err },
+		"identity":  func() error { _, _, err := resolveAppEngineV1(t.Context(), pinned, timeout); return err },
+		"target":    func() error { _, err := verifiedLocalDockerTargetV1(t.Context(), spec, timeout); return err },
+		"preflight": func() error { _, err := checkDockerResponsive(t.Context(), pinned, timeout); return err },
+	} {
+		start := time.Now()
+		if err, elapsed := probe(), time.Since(start); err == nil || elapsed > timeout+dockerProbeWaitDelayV1+2*time.Second {
+			t.Errorf("%s probe returned %v after %s", name, err, elapsed)
+		}
+	}
+}
+
 func TestAppEngineV1RefusesUnverifiedBinding(t *testing.T) {
 	const local = "unix:///run/docker.sock"
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
