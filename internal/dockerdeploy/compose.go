@@ -34,6 +34,7 @@ type CommandSpec struct {
 type RunOptions struct {
 	workloadLifecycle      *workloadLifecycleV1
 	gracefulCancellation   bool
+	waitDelay              time.Duration
 	Context                context.Context
 	Stdin                  io.Reader
 	Stdout                 io.Writer
@@ -252,7 +253,7 @@ func runCommandRaw(spec CommandSpec, options RunOptions) (resultErr error) {
 		command.Stdout = stdout
 		command.Stderr = stderr
 	}
-	if err := command.Run(); err != nil {
+	if err := runWithOutputWaitV1(command, options.waitDelay); err != nil {
 		var result error
 		output := capturedOutput.String()
 		if capture != nil {
@@ -336,7 +337,7 @@ func checkDockerResponsive(ctx context.Context, spec CommandSpec, timeout time.D
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
-	if err := command.Run(); err != nil {
+	if err := runWithOutputWaitV1(command, dockerProbeWaitDelayV1); err != nil {
 		if errors.Is(preflightCtx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("docker daemon did not respond within %s", timeout)
 		}
