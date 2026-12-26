@@ -519,6 +519,9 @@ func (lock *OperationLock) RecordAppInvocationV1(next AppInvocationV1) (AppInvoc
 		return AppInvocationV1{}, fmt.Errorf("terminal removal cannot advance app run %q toward start", next.RunID)
 	}
 	if reflect.DeepEqual(merged, existing) {
+		if err := syncAtomicStateFileDirectory(filepath.Dir(path)); err != nil {
+			return AppInvocationV1{}, fmt.Errorf("confirm live app run durability: %w", err)
+		}
 		return merged, nil
 	}
 	queue.AppInvocations[index] = merged

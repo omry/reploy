@@ -22,7 +22,26 @@ type verifiedDockerTargetV1 struct {
 	Context  string
 }
 
-var errAppOwnershipMismatchV1 = errors.New("app container ownership mismatch")
+// A docker wrapper's child can keep the output open after the wrapper is
+// killed. This bounds how long a probe or an app stop or remove command then
+// outlives its deadline.
+const dockerProbeWaitDelayV1 = 250 * time.Millisecond
+
+// runWithOutputWaitV1 runs command and stops waiting for its output after
+// waitDelay. A wrapper can exit successfully while a child still holds the
+// output. Its answer is then complete, so that case is a success.
+func runWithOutputWaitV1(command *exec.Cmd, waitDelay time.Duration) error {
+	command.WaitDelay = waitDelay
+	if err := command.Run(); !errors.Is(err, exec.ErrWaitDelay) {
+		return err
+	}
+	return nil
+}
+
+var (
+	errAppOwnershipMismatchV1 = errors.New("app container ownership mismatch")
+	errAppEngineUnreachableV1 = errors.New("Docker engine is unreachable")
+)
 
 // One request or settlement phase owns this binding. Multiple inspections of
 // the same endpoint share the initial probe and the caller's absolute deadline.
@@ -86,12 +105,12 @@ func (engine *appEngineV1) identity() (string, error) {
 	}
 	output := newBoundedPortableToolProbeOutput(1026, nil)
 	cmd := CommandSpec{Name: "docker", Args: []string{"info", "--format", "{{.ID}}"}}
-	err := engine.run(cmd, RunOptions{Context: engine.ctx, Stdout: output, Stderr: io.Discard})
+	err := engine.run(cmd, RunOptions{Context: engine.ctx, Stdout: output, Stderr: io.Discard, waitDelay: dockerProbeWaitDelayV1})
 	if cause := engine.ctx.Err(); cause != nil {
 		return "", cause
 	}
 	if err != nil {
-		return "", fmt.Errorf("query Docker daemon identity: %w", err)
+		return "", fmt.Errorf("%w: query Docker daemon identity: %w", errAppEngineUnreachableV1, err)
 	}
 	id, newline := strings.CutSuffix(output.content.String(), "\n")
 	if newline {
@@ -212,7 +231,7 @@ func inspectDockerContextEndpointV1(ctx context.Context, spec CommandSpec, timeo
 	var stderr bytes.Buffer
 	command.Stdout = &stdout
 	command.Stderr = &stderr
-	if err := command.Run(); err != nil {
+	if err := runWithOutputWaitV1(command, dockerProbeWaitDelayV1); err != nil {
 		if probeCtx.Err() == context.DeadlineExceeded {
 			return "", fmt.Errorf("Docker context inspection did not respond within %s", effectiveDockerPreflightTimeout(timeout))
 		}
@@ -243,7 +262,7 @@ func inspectDockerContextTargetV1(ctx context.Context, spec CommandSpec, timeout
 	var stderr bytes.Buffer
 	command.Stdout = &stdout
 	command.Stderr = &stderr
-	if err := command.Run(); err != nil {
+	if err := runWithOutputWaitV1(command, dockerProbeWaitDelayV1); err != nil {
 		if probeCtx.Err() == context.DeadlineExceeded {
 			return verifiedDockerTargetV1{}, fmt.Errorf("Docker context inspection did not respond within %s", effectiveDockerPreflightTimeout(timeout))
 		}

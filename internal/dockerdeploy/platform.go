@@ -284,7 +284,7 @@ func detectDockerRuntime(ctx context.Context, spec CommandSpec, timeout time.Dur
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
-	if err := command.Run(); err != nil {
+	if err := runWithOutputWaitV1(command, dockerProbeWaitDelayV1); err != nil {
 		if probeCtx.Err() == context.DeadlineExceeded {
 			return dockerRuntimeInfo{}, fmt.Errorf("docker info did not respond within %s", timeout)
 		}

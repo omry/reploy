@@ -1,0 +1,2 @@
+kind: Fixed
+body: Keep Docker endpoint and daemon checks within their time limit when a Docker wrapper leaves a child process running.

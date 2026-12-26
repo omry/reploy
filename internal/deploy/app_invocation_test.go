@@ -364,6 +364,25 @@ func TestRecordAppInvocationV1NeverRecreatesRetiredOwner(t *testing.T) {
 	}
 }
 
+func TestRecordAppInvocationV1ConfirmsDurabilityForUnchangedFacts(t *testing.T) {
+	_, lock := appRunTestLockV1(t)
+	owner := createdAppOwnerFixtureV1(t, "run-0000000000000001")
+	commitAppOwnersV1(t, lock, owner)
+
+	originalSync := syncAtomicStateFileDirectory
+	t.Cleanup(func() { syncAtomicStateFileDirectory = originalSync })
+	wantErr := errors.New("directory sync failed")
+	syncAtomicStateFileDirectory = func(string) error { return wantErr }
+	if _, err := lock.RecordAppInvocationV1(owner); !errors.Is(err, wantErr) {
+		t.Fatalf("unchanged record error = %v, want %v", err, wantErr)
+	}
+
+	syncAtomicStateFileDirectory = originalSync
+	if _, err := lock.RecordAppInvocationV1(owner); err != nil {
+		t.Fatalf("unchanged record retry = %v", err)
+	}
+}
+
 func TestReadAppRunSnapshotV1ObservesWithoutMutation(t *testing.T) {
 	dir, lock := appRunTestLockV1(t)
 	held, released, missing := "run-0000000000000001", "run-0000000000000002", "run-0000000000000003"
