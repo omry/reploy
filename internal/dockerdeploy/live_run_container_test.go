@@ -2,12 +2,19 @@ package dockerdeploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -618,5 +625,258 @@ func TestAppEngineV1DeadlineCoversInspection(t *testing.T) {
 	}))
 	if got != nil || !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
 		t.Fatalf("got %+v %v, probes=%d", got, err, calls)
+	}
+}
+
+// appDaemonV1 is a small Docker stand-in with a real local socket. before runs
+// ahead of each command and can fail it or change the containers.
+type appDaemonV1 struct {
+	endpoint, id string
+	mutex        sync.Mutex
+	containers   map[string]*appDaemonContainerV1
+	commands     []string
+	before       func(command string, options RunOptions) error
+}
+
+type appDaemonContainerV1 struct {
+	name, state, finished string
+	exit                  int
+	labels                map[string]string
+}
+
+func newAppDaemonV1(t *testing.T) *appDaemonV1 {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a Unix domain socket")
+	}
+	dir, err := os.MkdirTemp("", "app-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "engine.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := &appDaemonV1{endpoint: "unix://" + path, id: "daemon-one", containers: map[string]*appDaemonContainerV1{}}
+	server := &http.Server{Handler: http.HandlerFunc(daemon.serve)}
+	go server.Serve(listener)
+	t.Cleanup(func() { _ = server.Close() })
+	return daemon
+}
+
+func (daemon *appDaemonV1) serve(w http.ResponseWriter, r *http.Request) {
+	daemon.mutex.Lock()
+	defer daemon.mutex.Unlock()
+	target := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/json")
+	for id, container := range daemon.containers {
+		if target == id || target == container.name {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id": id, "Name": "/" + container.name, "Config": map[string]any{"Labels": container.labels},
+				"State": map[string]any{"Status": container.state, "Running": container.state == "running",
+					"ExitCode": container.exit, "FinishedAt": container.finished},
+			})
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNotFound)
+	_ = json.NewEncoder(w).Encode(map[string]string{"message": "No such container: " + target})
+}
+
+func (daemon *appDaemonV1) run(spec CommandSpec, options RunOptions) error {
+	command := strings.Join(spec.Args[:2], " ")
+	target := spec.Args[len(spec.Args)-1]
+	if daemon.before != nil {
+		if err := daemon.before(command, options); err != nil {
+			return err
+		}
+	}
+	daemon.mutex.Lock()
+	defer daemon.mutex.Unlock()
+	if spec.Args[0] == "info" {
+		_, err := io.WriteString(options.Stdout, daemon.id+"\n")
+		return err
+	}
+	daemon.commands = append(daemon.commands, command)
+	container := daemon.containers[target]
+	if container == nil {
+		return fmt.Errorf("No such container: %s", target)
+	}
+	switch command {
+	case "container stop":
+		container.state, container.exit, container.finished = "exited", 137, "2026-01-02T03:04:05.678Z"
+	case "container rm":
+		delete(daemon.containers, target)
+	}
+	return nil
+}
+
+// owner returns ownership in phase and, unless state is empty, its container.
+func (daemon *appDaemonV1) owner(t *testing.T, number int, phase, started, state string) deploy.AppInvocationV1 {
+	t.Helper()
+	boot, err := deploy.CurrentBootSessionIDV1()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := deploy.AppInvocationV1{
+		RunID: fmt.Sprintf("run-%016x", number), CommandName: "export", Environment: "demo", GenerationReference: "g1",
+		BuildIdentity: "sha256:" + strings.Repeat("a", 64), BootSession: boot, Phase: phase, Started: started,
+		Endpoint: daemon.endpoint, DaemonID: daemon.id, ContainerName: fmt.Sprintf("app-%d", number),
+		ContainerID: fmt.Sprintf("%064x", number), CleanupState: deploy.AppRunCleanupPendingV1,
+	}
+	if state != "" {
+		daemon.containers[owner.ContainerID] = &appDaemonContainerV1{
+			name: owner.ContainerName, state: state, labels: appContainerLabelsV1(owner), exit: 7, finished: "2026-01-02T03:04:05.678Z",
+		}
+	}
+	return owner
+}
+
+func commitAppOwnersV1(t *testing.T, owners ...deploy.AppInvocationV1) *deploy.OperationLock {
+	t.Helper()
+	operation, err := deploy.AcquireOperationLock(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = operation.Unlock() })
+	queue := deploy.NewLiveRunQueueV1()
+	queue.AppInvocations = owners
+	if err := operation.CommitLiveRunQueueV1(queue); err != nil {
+		t.Fatal(err)
+	}
+	return operation
+}
+
+// appRunFactsV1 returns each run's current facts and whether it is retired.
+func appRunFactsV1(t *testing.T, operation *deploy.OperationLock) (map[string]deploy.AppInvocationV1, map[string]deploy.RunHistoryRecordV1) {
+	t.Helper()
+	snapshot, err := operation.ReadAppRunSnapshotV1()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, retired := map[string]deploy.AppInvocationV1{}, map[string]deploy.RunHistoryRecordV1{}
+	for _, owner := range snapshot.Queue.AppInvocations {
+		live[owner.RunID] = owner
+	}
+	for _, record := range snapshot.History.Records {
+		retired[record.Run.RunID] = record
+	}
+	return live, retired
+}
+
+func openAppDaemonV1(t *testing.T, daemon *appDaemonV1) *appEngineV1 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancel)
+	engine, err := openAppEngineV1(ctx, daemon.endpoint, daemon.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return engine
+}
+
+func TestSettleAppContainerV1CommitsEachStepBeforeTheNext(t *testing.T) {
+	daemon := newAppDaemonV1(t)
+	owner := daemon.owner(t, 1, deploy.AppRunPhaseRunningV1, deploy.AppRunStartedYesV1, "running")
+	operation := commitAppOwnersV1(t, owner)
+	engine := openAppDaemonV1(t, daemon)
+	daemon.before = func(command string, _ RunOptions) error {
+		live, retired := appRunFactsV1(t, operation)
+		facts := live[owner.RunID]
+		if len(retired) != 0 || facts.CleanupState != deploy.AppRunCleanupPendingV1 {
+			t.Errorf("%s ran after premature retirement: %+v", command, facts)
+		}
+		switch command {
+		case "container stop":
+			if facts.ControlIntent != deploy.AppRunIntentStopV1 {
+				t.Errorf("stop preceded its intent: %+v", facts)
+			}
+		case "container rm":
+			if facts.Phase != deploy.AppRunPhaseStoppedV1 || facts.TerminalCause != deploy.AppRunCauseStoppedV1 ||
+				facts.ExitCode != "137" || facts.FinishedAt != "2026-01-02T03:04:05Z" {
+				t.Errorf("removal preceded the captured result: %+v", facts)
+			}
+		}
+		return nil
+	}
+	result, deferred, err := settleAppContainerV1(operation, engine, owner)
+	if err != nil || deferred != nil || result.CleanupState != deploy.AppRunCleanupVerifiedAbsentV1 {
+		t.Fatalf("settle = %+v, %v, %v", result, deferred, err)
+	}
+	live, retired := appRunFactsV1(t, operation)
+	if len(live) != 0 || retired[owner.RunID].Run.ExitCode != "137" ||
+		!slices.Equal(daemon.commands, []string{"container stop", "container rm"}) {
+		t.Fatalf("live %+v, retired %+v, commands %v", live, retired, daemon.commands)
+	}
+	// A late actor with the old facts must not bring the run back.
+	daemon.before = nil
+	if _, _, err := settleAppContainerV1(operation, engine, owner); err == nil {
+		t.Fatal("settled a retired run again")
+	}
+	if live, _ := appRunFactsV1(t, operation); len(live) != 0 {
+		t.Fatalf("retired run returned: %+v", live)
+	}
+}
+
+func TestSettleAppContainerV1RetainsUnfinishedWork(t *testing.T) {
+	for _, test := range []struct {
+		name, reason, cleanup string
+		fail                  func(*appDaemonV1, string) error
+	}{
+		{"stop fails", "", deploy.AppRunCleanupPendingV1, func(_ *appDaemonV1, command string) error {
+			if command == "container stop" {
+				return errors.New("stop refused")
+			}
+			return nil
+		}},
+		{"removal fails", "container-cleanup-failed", deploy.AppRunCleanupFailedV1, func(_ *appDaemonV1, command string) error {
+			if command == "container rm" {
+				return errors.New("removal refused")
+			}
+			return nil
+		}},
+		{"daemon changes", "ownership-mismatch", deploy.AppRunCleanupPendingV1, func(daemon *appDaemonV1, command string) error {
+			if command == "container rm" {
+				daemon.id = "daemon-two"
+			}
+			return nil
+		}},
+		{"daemon is lost", "engine-unreachable", deploy.AppRunCleanupPendingV1, func(daemon *appDaemonV1, command string) error {
+			if command == "info --format" && slices.Contains(daemon.commands, "container rm") {
+				return errors.New("daemon is lost")
+			}
+			return nil
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			daemon := newAppDaemonV1(t)
+			owner := daemon.owner(t, 1, deploy.AppRunPhaseRunningV1, deploy.AppRunStartedYesV1, "running")
+			operation := commitAppOwnersV1(t, owner)
+			engine := openAppDaemonV1(t, daemon)
+			daemon.before = func(command string, _ RunOptions) error { return test.fail(daemon, command) }
+			_, deferred, err := settleAppContainerV1(operation, engine, owner)
+			if err != nil || deferred == nil {
+				t.Fatalf("settle = %v, %v", deferred, err)
+			}
+			live, retired := appRunFactsV1(t, operation)
+			facts := live[owner.RunID]
+			if len(retired) != 0 || facts.ControlIntent != deploy.AppRunIntentStopV1 || facts.CleanupState != test.cleanup ||
+				test.reason != "" && !slices.Contains(facts.ReasonCodes, test.reason) {
+				t.Fatalf("retained %+v, retired %+v", facts, retired)
+			}
+			// The retry keeps the first result.
+			daemon.before, daemon.id = nil, owner.DaemonID
+			if container := daemon.containers[owner.ContainerID]; container != nil && container.state == "exited" {
+				container.exit = 9
+			}
+			if _, deferred, err := settleAppContainerV1(operation, engine, facts); deferred != nil || err != nil {
+				t.Fatalf("retry = %v, %v", deferred, err)
+			}
+			live, retired = appRunFactsV1(t, operation)
+			if record := retired[owner.RunID].Run; len(live) != 0 || record.ExitCode != "137" || record.TerminalCause != deploy.AppRunCauseStoppedV1 {
+				t.Fatalf("retry left %+v, recorded %+v", live, record)
+			}
+		})
 	}
 }
