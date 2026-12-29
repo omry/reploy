@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -225,5 +226,44 @@ func TestPlanTransientContainerExecutionV1RejectsInvalidIdentity(t *testing.T) {
 	}
 	if _, err := PlanTransientContainerExecutionV1(DockerExecutionPlan{}, command, nil, "run-0000000000000001", false, false); err == nil || !strings.Contains(err.Error(), "base container name") {
 		t.Fatalf("missing base name error = %v", err)
+	}
+}
+
+func TestPlanAppContainerExecutionV1KeepsTheResultForReploy(t *testing.T) {
+	plan := DockerExecutionPlan{
+		DeploymentDir: t.TempDir(), Image: "reploy/demo:staging", ContainerName: "demo",
+		Sandbox: newApplicationSandboxPlanV1(RuntimeUserPlan{UID: 501, GID: 20, DockerUser: "501:20"}),
+	}
+	command := ResolvedEnvironmentCommand{Argv: []string{"/opt/demo", "export", "--rm"}}
+	owner := deploy.AppInvocationV1{
+		RunID: "run-00010203040506ff", CommandName: "export", Environment: "demo",
+		GenerationReference: "reploy/env/demo:g-current", BuildIdentity: "sha256:" + strings.Repeat("a", 64),
+	}
+	shell, err := PlanTransientContainerExecutionV1(plan, command, nil, owner.RunID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := PlanAppContainerExecutionV1(plan, command, nil, owner, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removal := slices.Index(shell.Create.Args, "--rm")
+	labels := app.Create.Args[removal : len(app.Create.Args)-len(shell.Create.Args)+removal+1]
+	got := map[string]string{}
+	for index := 0; index < len(labels); index += 2 {
+		name, value, _ := strings.Cut(labels[index+1], "=")
+		if labels[index] != "--label" {
+			t.Fatalf("labels = %v", labels)
+		}
+		got[name] = value
+	}
+	if want := appContainerLabelsV1(owner); !reflect.DeepEqual(got, want) {
+		t.Fatalf("labels = %v, want %v", got, want)
+	}
+	// Everything else, including the app's own arguments, matches a shell run.
+	app.Create.Args = slices.Replace(slices.Clone(app.Create.Args), removal, removal+len(labels), "--rm")
+	app.Create.builtinSeccompIndex -= len(labels) - 1
+	if !reflect.DeepEqual(app, shell) {
+		t.Fatalf("app plan = %#v, want %#v", app, shell)
 	}
 }

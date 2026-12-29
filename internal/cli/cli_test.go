@@ -1938,6 +1938,33 @@ func TestParseDockerAppOutputOptions(t *testing.T) {
 	}
 }
 
+func TestAppRunIDFileOption(t *testing.T) {
+	for _, args := range [][]string{{"--run-id-file", "run.id", "export"}, {"export", "--run-id-file=run.id"}} {
+		options, err := parseDockerAppOptions(args)
+		if err != nil || options.RunIDFile != "run.id" || !reflect.DeepEqual(options.CommandArgs, []string{"export"}) {
+			t.Fatalf("%v options = %#v, %v", args, options, err)
+		}
+	}
+	forwarded := []string{"export", "--", "--run-id-file", "run.id", "--run-id-file="}
+	if options, err := parseDockerAppOptions(forwarded); err != nil || options.RunIDFile != "" || !reflect.DeepEqual(options.CommandArgs, forwarded) {
+		t.Fatalf("forwarded options = %#v, %v", options, err)
+	}
+	for _, args := range [][]string{{"export", "--run-id-file"}, {"--run-id-file=", "export"}, {"--run-id-file", "", "export"}} {
+		if _, err := parseDockerAppOptions(args); err == nil {
+			t.Fatalf("parseDockerAppOptions(%#v) unexpectedly succeeded", args)
+		}
+	}
+	for _, args := range [][]string{{"app", "--run-id-file", "run.id"}, {"app", "--commands", "--run-id-file", "run.id"}} {
+		code, _, stderr := runCLI(args...)
+		if code != 2 || !strings.Contains(stderr, "--run-id-file requires an app command") {
+			t.Fatalf("args=%v code=%d stderr=%q", args, code, stderr)
+		}
+	}
+	if code, stdout, _ := runCLI("app", "--help"); code != 0 || !strings.Contains(stdout, "--run-id-file PATH") {
+		t.Fatalf("app help: code=%d stdout=%q", code, stdout)
+	}
+}
+
 func TestAppWaitRequiresCommand(t *testing.T) {
 	for _, args := range [][]string{{"app", "--wait"}, {"app", "--commands", "--wait"}} {
 		code, _, stderr := runCLI(args...)
@@ -2216,13 +2243,16 @@ func TestEmbeddedControlRunsDeployedAppCommandWithScriptPrefix(t *testing.T) {
 		t.Fatalf("stage failed: code=%d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 	markCLITestDeploymentInstalled(t, deployDir)
-	appArgs, matched, err := embeddedControlAppArguments(deployDir, []string{"--output-file", "report.json", "--wait", "config", "check"}, true)
-	wantAppArgs := []string{"--deployed-only", "--dir", deployDir, "--output-file", "report.json", "--wait", "config", "check"}
+	appArgs, matched, err := embeddedControlAppArguments(deployDir, []string{"--output-file", "report.json", "--run-id-file=run.id", "--wait", "config", "check"}, true)
+	wantAppArgs := []string{"--deployed-only", "--dir", deployDir, "--output-file", "report.json", "--run-id-file", "run.id", "--wait", "config", "check"}
 	if err != nil || !matched || !reflect.DeepEqual(appArgs, wantAppArgs) {
 		t.Fatalf("embedded output app args = %#v, matched=%v, error=%v", appArgs, matched, err)
 	}
+	if _, _, err := embeddedControlAppArguments(deployDir, []string{"--run-id-file=", "config", "check"}, true); err == nil {
+		t.Fatal("embedded control accepted an empty run ID file")
+	}
 	helpCode, helpStdout, helpStderr := runCLI("_control", "--dir", deployDir, "--script-name", "democtl", "--help")
-	if helpCode != 0 || helpStderr != "" || !strings.Contains(helpStdout, "--output-dir DIR") || !strings.Contains(helpStdout, "--output-file FILE") || !strings.Contains(helpStdout, "--wait") {
+	if helpCode != 0 || helpStderr != "" || !strings.Contains(helpStdout, "--output-dir DIR") || !strings.Contains(helpStdout, "--output-file FILE") || !strings.Contains(helpStdout, "--run-id-file PATH") || !strings.Contains(helpStdout, "--wait") {
 		t.Fatalf("embedded control help: code=%d stdout=%q stderr=%q", helpCode, helpStdout, helpStderr)
 	}
 }
@@ -2311,8 +2341,18 @@ func TestAppCommandDelegatesStagedCommand(t *testing.T) {
 	if code != 0 || stdout != "" || stderr != "" {
 		t.Fatalf("staged app command = %d/%q/%q", code, stdout, stderr)
 	}
-	if got.Dir != deployDir || !reflect.DeepEqual(got.CommandArgs, []string{"config", "check"}) || got.DeployedOnly {
+	if got.Dir != deployDir || !reflect.DeepEqual(got.CommandArgs, []string{"config", "check"}) || got.DeployedOnly || got.RunIDFile != "" {
 		t.Fatalf("app command options = %#v", got)
+	}
+
+	// The engine's verified exit is the command's exit, even inside a wrapper.
+	dockerAppCommand = func(options dockerdeploy.AppCommandOptions) error {
+		got = options
+		return fmt.Errorf("app command failed: %w", dockerdeploy.AppExitErrorV1{Code: 9})
+	}
+	code, _, stderr = runCLI("app", "--dir", deployDir, "--run-id-file", "run.id", "config", "check")
+	if code != 9 || got.RunIDFile != "run.id" || !strings.Contains(stderr, "app command failed: exit status 9") {
+		t.Fatalf("failed app command = %d, %#v, stderr %q", code, got, stderr)
 	}
 }
 

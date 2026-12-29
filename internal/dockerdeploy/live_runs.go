@@ -137,6 +137,11 @@ func stopLiveRunV1(
 			if err != nil {
 				return result, fmt.Errorf("bind controlled-session Docker endpoint for live run %q: %w", run.ID, err)
 			}
+		} else if owner, found := createdAppOwnerV1(queue, run.ID); found {
+			removeContainer, err = commandRunnerForPinnedDockerEndpointV1(owner.Endpoint, removeContainer)
+			if err != nil {
+				return result, fmt.Errorf("bind app Docker endpoint for live run %q: %w", run.ID, err)
+			}
 		}
 		for _, container := range liveRunContainerTargetsV1(queue, run) {
 			removeErr := removeContainer(
@@ -173,6 +178,16 @@ func controlledSessionOwnershipForLiveRunV1(
 	return deploy.ControlledSessionOwnershipV1{}, false
 }
 
+// createdAppOwnerV1 returns the owner of an app run whose container is known.
+func createdAppOwnerV1(queue deploy.LiveRunQueueV1, runID string) (deploy.AppInvocationV1, bool) {
+	for _, owner := range queue.AppInvocations {
+		if owner.RunID == runID && owner.ContainerID != "" {
+			return owner, true
+		}
+	}
+	return deploy.AppInvocationV1{}, false
+}
+
 // liveRunContainerTargetsV1 returns every exact container owned by a live run.
 // Workload-first ordering leaves the controller available to observe workload
 // termination for as long as possible. Controlled-session ownership remains
@@ -181,6 +196,9 @@ func liveRunContainerTargetsV1(queue deploy.LiveRunQueueV1, run deploy.LiveRunV1
 	targets := make([]string, 0, 2)
 	if run.Container != "" {
 		targets = append(targets, run.Container)
+	}
+	if owner, found := createdAppOwnerV1(queue, run.ID); found {
+		targets = append(targets, owner.ContainerID)
 	}
 	if ownership, found := controlledSessionOwnershipForLiveRunV1(queue, run.ID); found {
 		if ownership.Workload.ID != "" {

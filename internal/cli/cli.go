@@ -1087,6 +1087,7 @@ func runDockerApp(args []string, stdout io.Writer, stderr io.Writer, globalOptio
 		DeployedOnly:           options.DeployedOnly,
 		OutputDir:              options.OutputDir,
 		OutputFile:             options.OutputFile,
+		RunIDFile:              options.RunIDFile,
 		Wait:                   options.Wait,
 		Stdout:                 stdout,
 		Stderr:                 stderr,
@@ -1096,6 +1097,10 @@ func runDockerApp(args []string, stdout io.Writer, stderr io.Writer, globalOptio
 			return 130
 		}
 		fmt.Fprintf(stderr, "reploy app error: %v\n", err)
+		var exit dockerdeploy.AppExitErrorV1
+		if errors.As(err, &exit) {
+			return exit.Code
+		}
 		if code, ok := externalCommandExitCode(err); ok {
 			return code
 		}
@@ -1165,6 +1170,7 @@ type dockerAppOptions struct {
 	Format       string
 	OutputDir    string
 	OutputFile   string
+	RunIDFile    string
 	Wait         bool
 	CommandArgs  []string
 }
@@ -1222,6 +1228,12 @@ func parseDockerAppOptions(args []string) (dockerAppOptions, error) {
 				return dockerAppOptions{}, fmt.Errorf("%s requires a value", arg)
 			}
 			options.OutputFile = value
+		case "--run-id-file":
+			value, ok := optionValue(args, &index)
+			if !ok {
+				return dockerAppOptions{}, fmt.Errorf("%s requires a value", arg)
+			}
+			options.RunIDFile = value
 		default:
 			if strings.HasPrefix(arg, "--dir=") {
 				options.Dir = strings.TrimPrefix(arg, "--dir=")
@@ -1240,6 +1252,10 @@ func parseDockerAppOptions(args []string) (dockerAppOptions, error) {
 				options.OutputFile = strings.TrimPrefix(arg, "--output-file=")
 				continue
 			}
+			if strings.HasPrefix(arg, "--run-id-file=") {
+				options.RunIDFile = strings.TrimPrefix(arg, "--run-id-file=")
+				continue
+			}
 			options.CommandArgs = append(options.CommandArgs, arg)
 		}
 	}
@@ -1254,6 +1270,12 @@ func parseDockerAppOptions(args []string) (dockerAppOptions, error) {
 	}
 	if (options.OutputDir == "" && appOptionWasPresent(args, "--output-dir")) || (options.OutputFile == "" && appOptionWasPresent(args, "--output-file")) {
 		return dockerAppOptions{}, fmt.Errorf("output path must not be empty")
+	}
+	if options.RunIDFile == "" && appOptionWasPresent(args, "--run-id-file") {
+		return dockerAppOptions{}, fmt.Errorf("--run-id-file must not be empty")
+	}
+	if options.RunIDFile != "" && (options.Commands || len(options.CommandArgs) == 0) {
+		return dockerAppOptions{}, fmt.Errorf("--run-id-file requires an app command")
 	}
 	return options, nil
 }
@@ -3331,6 +3353,7 @@ Options:
   --deployed-only    Require an installed deployment and expose only deployed commands
   --output-dir DIR   Mount a persistent result directory at REPLOY_OUTPUT_DIR
   --output-file FILE Publish one complete result file from REPLOY_OUTPUT_FILE
+  --run-id-file PATH Write the new run ID to PATH before the app starts; PATH must not exist
   --wait             Queue behind conflicting app commands or shell sessions
   -h, --help         Show app command help
 `, "\n"))

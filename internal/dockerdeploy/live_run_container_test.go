@@ -1,14 +1,17 @@
 package dockerdeploy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -701,14 +704,22 @@ func (daemon *appDaemonV1) run(spec CommandSpec, options RunOptions) error {
 		_, err := io.WriteString(options.Stdout, daemon.id+"\n")
 		return err
 	}
+	if spec.Args[0] == "create" {
+		return daemon.create(spec, options)
+	}
 	daemon.commands = append(daemon.commands, command)
 	container := daemon.containers[target]
 	if container == nil {
 		return fmt.Errorf("No such container: %s", target)
 	}
 	switch command {
+	case "start --attach":
+		container.state, container.finished = "exited", "2026-01-02T03:04:05.678Z"
+		return dockerExitErrorV1(container.exit)
 	case "container stop":
-		container.state, container.exit, container.finished = "exited", 137, "2026-01-02T03:04:05.678Z"
+		if container.state == "running" {
+			container.state, container.exit, container.finished = "exited", 137, "2026-01-02T03:04:05.678Z"
+		}
 	case "container rm":
 		delete(daemon.containers, target)
 	}
@@ -893,6 +904,558 @@ func TestSettleAppContainerV1RetainsUnfinishedWork(t *testing.T) {
 			live, retired = appRunFactsV1(t, operation)
 			if record := retired[owner.RunID].Run; len(live) != 0 || record.ExitCode != "137" || record.TerminalCause != deploy.AppRunCauseStoppedV1 {
 				t.Fatalf("retry left %+v, recorded %+v", live, record)
+			}
+		})
+	}
+}
+
+const createdAppIDV1 = "00000000000000000000000000000000000000000000000000000000000000c1"
+
+// create adds the planned container. Its app later exits with code 7.
+func (daemon *appDaemonV1) create(spec CommandSpec, options RunOptions) error {
+	daemon.commands = append(daemon.commands, "create")
+	container := &appDaemonContainerV1{state: "created", exit: 7, labels: map[string]string{}}
+	for index, argument := range spec.Args {
+		switch argument {
+		case "--name":
+			container.name = spec.Args[index+1]
+		case "--label":
+			name, value, _ := strings.Cut(spec.Args[index+1], "=")
+			container.labels[name] = value
+		}
+	}
+	daemon.containers[createdAppIDV1] = container
+	_, err := io.WriteString(options.Stdout, createdAppIDV1+"\n")
+	return err
+}
+
+// dockerExitErrorV1 is the error of a real client process that exits with code.
+func dockerExitErrorV1(code int) error {
+	if err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run(); err != nil {
+		return fmt.Errorf("docker failed: %w", err)
+	}
+	return nil
+}
+
+type admittedAppFixtureV1 struct {
+	dir       string
+	daemon    *appDaemonV1
+	operation *deploy.OperationLock
+	owner     deploy.AppInvocationV1
+	execution TransientContainerExecutionV1
+	backend   appRunBackendV1
+	stderr    bytes.Buffer
+}
+
+func newAdmittedAppFixtureV1(t *testing.T) *admittedAppFixtureV1 {
+	t.Helper()
+	fixture := &admittedAppFixtureV1{dir: t.TempDir(), daemon: newAppDaemonV1(t)}
+	fixture.operation = fixture.lock(t)
+	run := liveRunAdmissionFixtureV1("run-0000000000000001", false)
+	holdLiveRunLeaseV1(t, fixture.operation, run.ID)
+	var err error
+	fixture.owner, err = fixture.operation.AdmitAppInvocationV1(deploy.AppInvocationV1{
+		RunID: run.ID, CommandName: run.Name, Environment: "demo", GenerationReference: run.GenerationReference,
+		BuildIdentity: "sha256:" + strings.Repeat("a", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.operation.AdmitLiveRunV1(run, false); err != nil {
+		t.Fatal(err)
+	}
+	fixture.execution, err = PlanAppContainerExecutionV1(
+		DockerExecutionPlan{DeploymentDir: fixture.dir, ContainerName: "demo", Image: "demo:image", Sandbox: newApplicationSandboxPlanV1(RuntimeUserPlan{UID: 1000, GID: 1000, DockerUser: "1000:1000"})},
+		ResolvedEnvironmentCommand{Argv: []string{"/bin/true"}}, nil, fixture.owner, false, false,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.backend = appRunBackendV1{
+		acquire: deploy.AcquireOperationLock, run: fixture.daemon.run,
+		resolve: func(context.Context, CommandSpec, time.Duration) (string, string, error) {
+			return fixture.daemon.endpoint, fixture.daemon.id, nil
+		},
+		discoveryTimeout: 20 * time.Second, completionTimeout: 20 * time.Second,
+	}
+	return fixture
+}
+
+func (fixture *admittedAppFixtureV1) lock(t *testing.T) *deploy.OperationLock {
+	t.Helper()
+	operation, err := deploy.AcquireOperationLock(t.Context(), fixture.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = operation.Unlock() })
+	return operation
+}
+
+// runPinned requires the app's recorded endpoint for each command.
+func (fixture *admittedAppFixtureV1) runPinned(t *testing.T) commandRunner {
+	return func(spec CommandSpec, options RunOptions) error {
+		if host, _ := commandSpecEnvironmentValueV1(spec, "DOCKER_HOST"); host != fixture.daemon.endpoint {
+			t.Errorf("%v used endpoint %q", spec.Args, host)
+		}
+		return fixture.daemon.run(spec, options)
+	}
+}
+
+func (fixture *admittedAppFixtureV1) run(ctx context.Context) (bool, error) {
+	return runAdmittedAppContainerV1(ctx, fixture.dir, fixture.operation, fixture.owner, fixture.execution, RunOptions{Stderr: &fixture.stderr}, fixture.backend)
+}
+
+// facts checks that the run left no lock behind, then reads it. live is nil
+// once the run is retired.
+func (fixture *admittedAppFixtureV1) facts(t *testing.T) (live *deploy.AppInvocationV1, retired deploy.RunHistoryRecordV1) {
+	t.Helper()
+	operation := fixture.lock(t)
+	defer operation.Unlock()
+	owners, records := appRunFactsV1(t, operation)
+	queue, _, err := operation.ReadLiveRunQueueV1()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner, found := owners[fixture.owner.RunID]; found {
+		return &owner, retired
+	}
+	if len(queue.Runs) != 0 {
+		t.Fatalf("retired run kept its scheduling row: %+v", queue.Runs)
+	}
+	return nil, records[fixture.owner.RunID]
+}
+
+func TestRunAdmittedAppContainerV1RecordsEachStepBeforeItsEffect(t *testing.T) {
+	fixture := newAdmittedAppFixtureV1(t)
+	fixture.daemon.before = func(command string, _ RunOptions) error {
+		if command == "info --format" {
+			return nil
+		}
+		operation := fixture.operation
+		if command == "start --attach" {
+			// Attached execution must not hold the deployment lock.
+			operation = fixture.lock(t)
+			defer operation.Unlock()
+		}
+		queue, _, err := operation.ReadLiveRunQueueV1()
+		if command == "container rm" {
+			// Completion holds a lock of its own; the queue file is stable then.
+			return nil
+		}
+		if err != nil || len(queue.AppInvocations) != 1 || len(queue.Runs) != 1 || queue.Runs[0].Container != "" {
+			t.Errorf("%s: queue %+v, %v", command, queue, err)
+			return nil
+		}
+		facts := queue.AppInvocations[0]
+		if facts.Endpoint != fixture.daemon.endpoint || facts.DaemonID != "daemon-one" || facts.ContainerName != fixture.execution.Container ||
+			facts.CleanupState != deploy.AppRunCleanupPendingV1 {
+			t.Errorf("%s preceded its engine identity: %+v", command, facts)
+		}
+		wantPhase, wantID := deploy.AppRunPhaseCreatingV1, ""
+		if command == "start --attach" {
+			wantPhase, wantID = deploy.AppRunPhaseStartingV1, createdAppIDV1
+		}
+		if facts.Phase != wantPhase || facts.ContainerID != wantID {
+			t.Errorf("%s preceded its intent: %+v", command, facts)
+		}
+		return nil
+	}
+	retained, err := fixture.run(t.Context())
+	var exit *exec.ExitError
+	if retained || !errors.As(err, &exit) || exit.ExitCode() != 7 || !strings.HasPrefix(err.Error(), "docker failed: ") {
+		t.Fatalf("run = %t, %v", retained, err)
+	}
+	live, record := fixture.facts(t)
+	if live != nil || record.Run.ExitCode != "7" || record.Run.ClientExitCode != "7" || record.Run.TerminalCause != deploy.AppRunCauseExitedV1 ||
+		record.Run.Started != deploy.AppRunStartedYesV1 || record.Run.FinishedAt != "2026-01-02T03:04:05Z" {
+		t.Fatalf("live %+v, recorded %+v", live, record)
+	}
+	if !slices.Equal(fixture.daemon.commands, []string{"create", "start --attach", "container rm"}) || fixture.stderr.Len() != 0 {
+		t.Fatalf("commands %v, stderr %q", fixture.daemon.commands, fixture.stderr.String())
+	}
+}
+
+func TestRunAdmittedAppContainerV1SelectsTheVerifiedResult(t *testing.T) {
+	outputErr := errors.New("write app output: disk full")
+	for _, test := range []struct {
+		name          string
+		engine        int
+		state         string
+		client        error
+		wantCode      int
+		wantCause     error
+		wantWarning   string
+		wantExit      string
+		wantCauseName string
+	}{
+		{"agree on success", 0, "exited", nil, 0, nil, "", "0", deploy.AppRunCauseExitedV1},
+		{"engine reports a failure", 9, "exited", nil, 9, nil, "using the engine's exit 9", "9", deploy.AppRunCauseExitedV1},
+		{"engine reports success", 0, "exited", dockerExitErrorV1(1), 0, nil, "using the engine's exit 0", "0", deploy.AppRunCauseExitedV1},
+		{"engine exit is unusable", 4096, "exited", dockerExitErrorV1(5), -1, nil, "did not report a verified exit code", "", deploy.AppRunCauseExitedV1},
+		{"output failure after the app ended", 0, "exited", outputErr, -1, outputErr, "", "0", ""},
+		{"attach failure stops the app", 0, "running", outputErr, -1, outputErr, "", "137", deploy.AppRunCauseStoppedV1},
+		{"client loses the running app", 0, "running", dockerExitErrorV1(1), -1, errAppDetachedV1, "", "137", deploy.AppRunCauseStoppedV1},
+		{"client detaches from the running app", 0, "running", nil, -1, errAppDetachedV1, "", "137", deploy.AppRunCauseStoppedV1},
+		{"start is refused", 127, "created", dockerExitErrorV1(127), -1, nil, "", "", deploy.AppRunCauseCanceledV1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newAdmittedAppFixtureV1(t)
+			fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+				if spec.Args[0] != "start" {
+					return fixture.daemon.run(spec, options)
+				}
+				if spec.Args[len(spec.Args)-1] != createdAppIDV1 {
+					t.Errorf("start did not use the full ID: %v", spec.Args)
+				}
+				container := fixture.daemon.containers[createdAppIDV1]
+				container.state, container.exit, container.finished = test.state, test.engine, "2026-01-02T03:04:05Z"
+				return test.client
+			}
+			retained, err := fixture.run(t.Context())
+			var exit AppExitErrorV1
+			if errors.As(err, &exit) != (test.wantCode > 0) || exit.Code != max(test.wantCode, 0) || retained {
+				t.Fatalf("run = %t, %v", retained, err)
+			}
+			if test.wantCode == 0 && err != nil || test.wantCode < 0 && test.client != nil && !errors.Is(err, test.client) || test.wantCause != nil && !errors.Is(err, test.wantCause) {
+				t.Fatalf("error = %v", err)
+			}
+			if warned := fixture.stderr.String(); (warned != "") != (test.wantWarning != "") || !strings.Contains(warned, test.wantWarning) {
+				t.Fatalf("stderr = %q", warned)
+			}
+			live, record := fixture.facts(t)
+			if live != nil || record.Run.ExitCode != test.wantExit || record.Run.TerminalCause != test.wantCauseName || len(fixture.daemon.containers) != 0 {
+				t.Fatalf("live %+v, recorded %+v", live, record)
+			}
+		})
+	}
+}
+
+func TestRunAdmittedAppContainerV1KeepsLostClientErrorAfterFailedCheck(t *testing.T) {
+	fixture := newAdmittedAppFixtureV1(t)
+	client, failed := dockerExitErrorV1(1), false
+	fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+		started := slices.Contains(fixture.daemon.commands, "start --attach")
+		switch {
+		case spec.Args[0] == "start":
+			_ = fixture.daemon.run(spec, options)
+			fixture.daemon.mutex.Lock()
+			defer fixture.daemon.mutex.Unlock()
+			fixture.daemon.containers[createdAppIDV1].state = "running"
+			return client
+		case started && spec.Args[0] == "info" && !failed:
+			failed = true
+			return errors.New("daemon is restarting")
+		}
+		return fixture.daemon.run(spec, options)
+	}
+	retained, err := fixture.run(t.Context())
+	var exit AppExitErrorV1
+	if retained || !failed || !errors.Is(err, errAppDetachedV1) || !errors.Is(err, client) || errors.As(err, &exit) {
+		t.Fatalf("run = %t, %v", retained, err)
+	}
+	if live, record := fixture.facts(t); live != nil || record.Run.TerminalCause != deploy.AppRunCauseStoppedV1 || record.Run.ExitCode != "137" {
+		t.Fatalf("live %+v, recorded %+v", live, record)
+	}
+}
+
+func TestCreateNotDispatchedV1IgnoresFailedFollowUp(t *testing.T) {
+	never := commandNotDispatchedErrorV1{errors.New("not started")}
+	if !createNotDispatchedV1(fmt.Errorf("create app container: %w", never)) {
+		t.Error("lost the proof of an unsent create")
+	}
+	if createNotDispatchedV1(fmt.Errorf("create app container: %w", errors.Join(errors.New("prepare failed"), never))) {
+		t.Error("a failed removal proved an unsent create")
+	}
+}
+
+func TestRunAdmittedAppContainerV1SettlesFailedCreateWithoutStarting(t *testing.T) {
+	createErr := errors.New("docker failed: exit status 125")
+	for _, test := range []struct {
+		name     string
+		create   func(*admittedAppFixtureV1, CommandSpec, RunOptions) error
+		want     error
+		reason   string
+		retained bool
+	}{
+		{"client never ran", func(_ *admittedAppFixtureV1, spec CommandSpec, options RunOptions) error {
+			spec.Name = filepath.Join(t.TempDir(), "missing-docker")
+			return runCommandRaw(spec, options)
+		}, fs.ErrNotExist, "canceled-before-create", false},
+		{"engine probe failed first", func(_ *admittedAppFixtureV1, spec CommandSpec, options RunOptions) error {
+			// The endpoint has no listener, so the request before create fails.
+			missing := "unix://" + filepath.Join(t.TempDir(), "none.sock")
+			return runCommandWithoutDockerPreflight(pinDockerEndpointV1(spec, missing), options)
+		}, nil, "canceled-before-create", false},
+		{"container appeared", func(fixture *admittedAppFixtureV1, spec CommandSpec, options RunOptions) error {
+			options.Stdout = io.Discard
+			return errors.Join(fixture.daemon.run(spec, options), createErr)
+		}, createErr, "", false},
+		{"ID was unusable", func(fixture *admittedAppFixtureV1, spec CommandSpec, options RunOptions) error {
+			_, _ = io.WriteString(options.Stdout, "WARNING: ")
+			return fixture.daemon.run(spec, options)
+		}, nil, "", false},
+		{"nothing is visible", func(*admittedAppFixtureV1, CommandSpec, RunOptions) error { return createErr }, createErr, "uncertain-create", true},
+		{"daemon is lost", func(fixture *admittedAppFixtureV1, _ CommandSpec, _ RunOptions) error {
+			fixture.daemon.before = func(string, RunOptions) error { return errors.New("daemon is lost") }
+			return createErr
+		}, createErr, "uncertain-create", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newAdmittedAppFixtureV1(t)
+			fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+				if spec.Args[0] == "create" {
+					return test.create(fixture, spec, options)
+				}
+				return fixture.daemon.run(spec, options)
+			}
+			retained, err := fixture.run(t.Context())
+			if retained != test.retained || err == nil || test.want != nil && !errors.Is(err, test.want) {
+				t.Fatalf("run = %t, %v", retained, err)
+			}
+			if slices.Contains(fixture.daemon.commands, "start --attach") || len(fixture.daemon.containers) != 0 {
+				t.Fatalf("commands %v, containers %v", fixture.daemon.commands, fixture.daemon.containers)
+			}
+			live, record := fixture.facts(t)
+			facts := record.Run
+			if test.retained {
+				if live == nil || !strings.Contains(fixture.stderr.String(), "container cleanup is unresolved") {
+					t.Fatalf("live %+v, stderr %q", live, fixture.stderr.String())
+				}
+				facts = deploy.AppInvocationV1{Phase: live.Phase, Started: live.Started, TerminalCause: deploy.AppRunCauseCanceledV1, ReasonCodes: live.ReasonCodes}
+				if live.Phase != deploy.AppRunPhaseCreatingV1 || live.ControlIntent != deploy.AppRunIntentCancelV1 {
+					t.Fatalf("uncertain create = %+v", live)
+				}
+			} else if live != nil {
+				t.Fatalf("live %+v", live)
+			}
+			if facts.TerminalCause != deploy.AppRunCauseCanceledV1 || facts.Started != deploy.AppRunStartedNoV1 ||
+				test.reason != "" && !slices.Contains(facts.ReasonCodes, test.reason) {
+				t.Fatalf("facts = %+v", facts)
+			}
+		})
+	}
+}
+
+func TestRunAdmittedAppContainerV1StopsInterruptedAppBeforeWaitingForTheLock(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		t.Run(fmt.Sprintf("native=%t", native), func(t *testing.T) {
+			fixture := newAdmittedAppFixtureV1(t)
+			ctx, interrupt := context.WithCancel(t.Context())
+			var busy *deploy.OperationLock
+			stopped := make(chan struct{})
+			fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+				if spec.Args[0] != "start" {
+					err := fixture.daemon.run(spec, options)
+					if strings.Join(spec.Args[:2], " ") == "container stop" {
+						if spec.Args[len(spec.Args)-1] != createdAppIDV1 || options.Context.Err() != nil || options.waitDelay != dockerProbeWaitDelayV1 {
+							t.Errorf("stop = %v, %v, output wait %s", spec.Args, options.Context.Err(), options.waitDelay)
+						}
+						// The other command ends only after the app stopped.
+						close(stopped)
+						_ = busy.Unlock()
+					}
+					return err
+				}
+				busy = fixture.lock(t)
+				fixture.daemon.mutex.Lock()
+				fixture.daemon.containers[createdAppIDV1].state = "running"
+				fixture.daemon.mutex.Unlock()
+				interrupt()
+				if native {
+					<-stopped
+				}
+				<-options.Context.Done()
+				return options.Context.Err()
+			}
+			retained, err := runAdmittedAppContainerV1(ctx, fixture.dir, fixture.operation, fixture.owner, fixture.execution,
+				RunOptions{Stderr: &fixture.stderr, gracefulCancellation: native}, fixture.backend)
+			if retained || !errors.Is(err, context.Canceled) {
+				t.Fatalf("run = %t, %v", retained, err)
+			}
+			live, record := fixture.facts(t)
+			if live != nil || record.Run.TerminalCause != deploy.AppRunCauseCanceledV1 || record.Run.ExitCode != "137" || record.Run.ClientExitCode != "" ||
+				!slices.Equal(fixture.daemon.commands, []string{"create", "container stop", "container rm"}) {
+				t.Fatalf("live %+v, recorded %+v, commands %v", live, record, fixture.daemon.commands)
+			}
+		})
+	}
+}
+
+func TestRunAdmittedAppContainerV1BlockedCreateFollowsItsCaller(t *testing.T) {
+	fixture := newAdmittedAppFixtureV1(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+		if spec.Args[0] != "create" {
+			return fixture.daemon.run(spec, options)
+		}
+		if _, bounded := options.Context.Deadline(); bounded {
+			t.Error("create received a new deadline")
+		}
+		cancel()
+		<-options.Context.Done()
+		// The daemon finishes the request after the client gave up.
+		options.Stdout = io.Discard
+		return errors.Join(options.Context.Err(), fixture.daemon.run(spec, options))
+	}
+	retained, err := fixture.run(ctx)
+	if retained || !errors.Is(err, context.Canceled) {
+		t.Fatalf("run = %t, %v", retained, err)
+	}
+	if live, record := fixture.facts(t); live != nil || record.Run.Started != deploy.AppRunStartedNoV1 || len(fixture.daemon.containers) != 0 {
+		t.Fatalf("live %+v, recorded %+v", live, record)
+	}
+}
+
+func TestRunAdmittedAppContainerV1RefusesBeforeCreate(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		prepare func(*admittedAppFixtureV1, context.CancelFunc)
+		want    string
+	}{
+		{"canceled", func(_ *admittedAppFixtureV1, cancel context.CancelFunc) { cancel() }, "context canceled"},
+		{"canceled after the engine check", func(fixture *admittedAppFixtureV1, cancel context.CancelFunc) {
+			fixture.backend.resolve = func(context.Context, CommandSpec, time.Duration) (string, string, error) {
+				cancel()
+				return fixture.daemon.endpoint, fixture.daemon.id, nil
+			}
+		}, "context canceled"},
+		{"no engine identity", func(fixture *admittedAppFixtureV1, _ context.CancelFunc) {
+			fixture.backend.resolve = func(context.Context, CommandSpec, time.Duration) (string, string, error) {
+				return "", "", errors.New("no daemon ID")
+			}
+		}, "no daemon ID"},
+		{"invalid plan", func(fixture *admittedAppFixtureV1, _ context.CancelFunc) { fixture.execution.Container = "other" }, "container"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newAdmittedAppFixtureV1(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			test.prepare(fixture, cancel)
+			retained, err := fixture.run(ctx)
+			if retained || err == nil || !strings.Contains(err.Error(), test.want) || len(fixture.daemon.commands) != 0 {
+				t.Fatalf("run = %t, %v, commands %v", retained, err, fixture.daemon.commands)
+			}
+			if live, record := fixture.facts(t); live != nil || record.Run.Phase != deploy.AppRunPhaseCanceledV1 ||
+				!slices.Equal(record.Run.ReasonCodes, []string{"canceled-before-create"}) {
+				t.Fatalf("live %+v, recorded %+v", live, record)
+			}
+		})
+	}
+}
+
+func TestRunAdmittedAppContainerV1FinishesUnderOneDeadline(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// command runs ahead of each engine command after the app ends.
+		command  func(*admittedAppFixtureV1, string) error
+		busy     bool
+		wantErr  string
+		wantWarn string
+		reason   string
+		cleanup  string
+	}{
+		{name: "lock stays busy", busy: true, wantWarn: "cleanup was deferred", cleanup: deploy.AppRunCleanupPendingV1},
+		{name: "removal exceeds the deadline", command: func(fixture *admittedAppFixtureV1, command string) error {
+			if command == "container rm" {
+				time.Sleep(fixture.backend.completionTimeout)
+			}
+			return nil
+		}, wantWarn: "cleanup was deferred", reason: "completion-deferred", cleanup: deploy.AppRunCleanupPendingV1},
+		{name: "removal is refused", command: func(_ *admittedAppFixtureV1, command string) error {
+			if command == "container rm" {
+				return errors.New("removal refused")
+			}
+			return nil
+		}, wantErr: "removal refused", reason: "container-cleanup-failed", cleanup: deploy.AppRunCleanupFailedV1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newAdmittedAppFixtureV1(t)
+			if test.wantErr == "" {
+				fixture.backend.completionTimeout = 500 * time.Millisecond
+			}
+			var busy *deploy.OperationLock
+			fixture.daemon.before = func(command string, _ RunOptions) error {
+				if test.busy && command == "start --attach" {
+					busy = fixture.lock(t)
+				}
+				if test.command != nil {
+					return test.command(fixture, command)
+				}
+				return nil
+			}
+			retained, err := fixture.run(t.Context())
+			if busy != nil {
+				_ = busy.Unlock()
+			}
+			var exit *exec.ExitError
+			if !retained || !errors.As(err, &exit) || exit.ExitCode() != 7 || strings.Contains(err.Error(), "deadline") ||
+				test.wantErr != "" && !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("run = %t, %v", retained, err)
+			}
+			if warned := fixture.stderr.String(); (warned != "") != (test.wantWarn != "") || !strings.Contains(warned, test.wantWarn) {
+				t.Fatalf("stderr = %q", warned)
+			}
+			live, _ := fixture.facts(t)
+			if live == nil || live.ContainerID != createdAppIDV1 || live.CleanupState != test.cleanup || test.reason != "" && (live.ExitCode != "7" || !slices.Contains(live.ReasonCodes, test.reason)) {
+				t.Fatalf("live = %+v", live)
+			}
+		})
+	}
+}
+
+func TestRunAdmittedAppContainerV1AcceptsAnotherActorsSettlement(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		act      func(*testing.T, *admittedAppFixtureV1, *deploy.OperationLock)
+		commands []string
+	}{
+		{"settled", func(t *testing.T, fixture *admittedAppFixtureV1, operation *deploy.OperationLock) {
+			live, _ := appRunFactsV1(t, operation)
+			engine := openAppDaemonV1(t, fixture.daemon)
+			if _, deferred, err := settleAppContainerV1(operation, engine, live[fixture.owner.RunID]); deferred != nil || err != nil {
+				t.Error(deferred, err)
+			}
+		}, []string{"create", "container stop", "container rm", "start --attach"}},
+		{"removed from the queue", func(t *testing.T, fixture *admittedAppFixtureV1, operation *deploy.OperationLock) {
+			if _, _, err := operation.RemoveLiveRunV1(fixture.owner.RunID); err != nil {
+				t.Error(err)
+			}
+		}, []string{"create", "start --attach", "container rm"}},
+		{"stopped by its run ID", func(t *testing.T, fixture *admittedAppFixtureV1, operation *deploy.OperationLock) {
+			_ = operation.Unlock()
+			result, err := stopLiveRunV1(t.Context(), fixture.dir, fixture.owner.RunID, 0,
+				liveRunsBackendV1{acquire: deploy.AcquireOperationLock, removeContainer: fixture.runPinned(t)})
+			if err != nil || !result.Found || len(fixture.daemon.containers) != 0 {
+				t.Errorf("stop = %+v, %v, containers %v", result, err, fixture.daemon.containers)
+			}
+		}, []string{"create", "container rm", "start --attach"}},
+		{"stopped by forced control", func(t *testing.T, fixture *admittedAppFixtureV1, operation *deploy.OperationLock) {
+			runs, err := stopActiveLiveRunsForControlV1(t.Context(), operation, 0, fixture.runPinned(t))
+			if err != nil || len(runs) != 1 || len(fixture.daemon.containers) != 0 {
+				t.Errorf("forced stop = %+v, %v, containers %v", runs, err, fixture.daemon.containers)
+			}
+		}, []string{"create", "container stop", "container rm", "start --attach"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newAdmittedAppFixtureV1(t)
+			fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+				if spec.Args[0] == "start" {
+					fixture.daemon.mutex.Lock()
+					fixture.daemon.containers[createdAppIDV1].state = "running"
+					fixture.daemon.mutex.Unlock()
+					operation := fixture.lock(t)
+					test.act(t, fixture, operation)
+					_ = operation.Unlock()
+				}
+				return fixture.daemon.run(spec, options)
+			}
+			retained, err := fixture.run(t.Context())
+			if retained || !errors.Is(err, ErrLiveRunStoppedV1) {
+				t.Fatalf("run = %t, %v", retained, err)
+			}
+			live, record := fixture.facts(t)
+			if live != nil || record.Run.TerminalCause != deploy.AppRunCauseStoppedV1 || !slices.Equal(fixture.daemon.commands, test.commands) {
+				t.Fatalf("live %+v, recorded %+v, commands %v", live, record, fixture.daemon.commands)
 			}
 		})
 	}

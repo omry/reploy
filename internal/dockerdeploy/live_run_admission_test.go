@@ -497,3 +497,36 @@ func TestAwaitLiveRunAdmissionV1PreflightsRecoveredContainerCleanup(t *testing.T
 		t.Fatal(err)
 	}
 }
+
+func TestAwaitLiveRunAdmissionV1RecordsWaitingAppRun(t *testing.T) {
+	dir := t.TempDir()
+	operation, err := deploy.AcquireOperationLock(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := liveRunAdmissionFixtureV1("run-0000000000000001", true), liveRunAdmissionFixtureV1("run-0000000000000002", true)
+	holdLiveRunLeaseV1(t, operation, first.ID)
+	holdLiveRunLeaseV1(t, operation, second.ID)
+	if _, err := operation.AdmitAppInvocationV1(deploy.AppInvocationV1{
+		RunID: second.ID, CommandName: second.Name, Environment: "demo", GenerationReference: second.GenerationReference,
+		BuildIdentity: "sha256:" + strings.Repeat("a", 64),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := operation.AdmitLiveRunV1(first, false); err != nil {
+		t.Fatal(err)
+	}
+	waited := errors.New("waited")
+	_, err = awaitLiveRunAdmissionV1(t.Context(), dir, operation, second, true, nil, liveRunAdmissionBackendV1{
+		acquire: deploy.AcquireOperationLock,
+		wait: func(ctx context.Context) error {
+			if live, _ := appCommandRunFactsV1(t, dir); live[second.ID].Phase != deploy.AppRunPhaseWaitingV1 {
+				t.Errorf("queued run = %+v", live[second.ID])
+			}
+			return waited
+		},
+	})
+	if !errors.Is(err, waited) {
+		t.Fatalf("admission error = %v", err)
+	}
+}
