@@ -20,9 +20,13 @@ import (
 
 var dockerListRuns = dockerdeploy.ListRunsV1
 var dockerInspectRun = dockerdeploy.InspectRunV1
-var dockerStopLiveRun = dockerdeploy.StopLiveRunV1
+var dockerStopRun = dockerdeploy.StopRunV1
+var dockerAbandonRun = dockerdeploy.AbandonRunV1
 
-const defaultRunsReadTimeout = 10 * time.Second
+const (
+	defaultRunsReadTimeout    = 10 * time.Second
+	defaultRunsControlTimeout = 30 * time.Second
+)
 
 type dockerRunsOptions struct {
 	Dir         string
@@ -31,6 +35,7 @@ type dockerRunsOptions struct {
 	All         bool
 	JSON        bool
 	Timeout     time.Duration
+	Acknowledge bool
 }
 
 // runsErrorV1 replaces a run result when no observation could be made. It
@@ -53,7 +58,7 @@ func runDockerRuns(args []string, stdout io.Writer, stderr io.Writer, globalOpti
 		return 0
 	}
 	action := args[0]
-	if action != "list" && action != "inspect" && action != "stop" {
+	if action != "list" && action != "inspect" && action != "stop" && action != "abandon" {
 		fmt.Fprintf(stderr, "reploy runs usage error: unknown command: %s\n", action)
 		printRunsShortUsage(stderr)
 		return 2
@@ -70,54 +75,45 @@ func runDockerRuns(args []string, stdout io.Writer, stderr io.Writer, globalOpti
 	}
 	options.Dir = resolveImplicitDeploymentDir(options.Dir, options.DirExplicit, io.Discard)
 
-	switch action {
-	case "list", "inspect":
-		ctx, cancel := context.WithTimeout(context.Background(), options.Timeout)
-		defer cancel()
-		return readDockerRuns(ctx, action, options, stdout, stderr, globalOptions.DockerTimeout)
-	case "stop":
-		result, err := dockerStopLiveRun(context.Background(), options.Dir, options.RunID, globalOptions.DockerTimeout)
-		dockerdeploy.WriteLiveRunRecoveryNoticeV1(stderr, result.Recovery)
-		if err != nil {
-			fmt.Fprintf(stderr, "reploy runs stop error: %v\n", err)
-			return 1
-		}
-		if !result.Found {
-			fmt.Fprintf(stdout, "No active run found for %s; it may have already finished.\n", options.RunID)
-			return 0
-		}
-		verb := "Stopped"
-		if result.Run.Status == deploy.LiveRunStatusWaitingV1 {
-			verb = "Canceled"
-		}
-		fmt.Fprintf(stdout, "%s %s %s %s.\n", verb, result.Run.Status, result.Run.Kind, result.Run.ID)
-		return 0
-	default:
-		panic("validated runs action was not handled")
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), options.Timeout)
+	defer cancel()
+	return executeDockerRuns(ctx, action, options, stdout, stderr, globalOptions.DockerTimeout)
 }
 
-func readDockerRuns(ctx context.Context, action string, options dockerRunsOptions, stdout io.Writer, stderr io.Writer, dockerTimeout time.Duration) int {
+func executeDockerRuns(ctx context.Context, action string, options dockerRunsOptions, stdout io.Writer, stderr io.Writer, dockerTimeout time.Duration) int {
 	var result any
 	var printText func()
 	var err error
-	if action == "list" {
+	// observed is false when the request ended before it could read the state.
+	code, observed := 0, true
+	switch action {
+	case "list":
 		var list dockerdeploy.RunsListV1
 		list, err = dockerListRuns(ctx, options.Dir, options.All)
-		result, printText = list, func() { printRunsList(stdout, list, options.All) }
-	} else {
+		result, printText, observed = list, func() { printRunsList(stdout, list, options.All) }, err == nil
+	case "inspect":
 		var run dockerdeploy.RunObservationV1
 		run, err = dockerInspectRun(ctx, options.Dir, options.RunID, dockerTimeout)
-		result, printText = run, func() { printRunObservation(stdout, run) }
+		result, printText, observed = run, func() { printRunObservation(stdout, run) }, err == nil
+	case "stop":
+		var stop dockerdeploy.RunStopV1
+		stop, err = dockerStopRun(ctx, options.Dir, options.RunID, dockerTimeout, stderr)
+		result, printText, observed = stop, func() { printRunStop(stdout, stop) }, err == nil || stop.Found
+	case "abandon":
+		var abandon dockerdeploy.RunAbandonV1
+		abandon, err = dockerAbandonRun(ctx, options.Dir, options.RunID, dockerTimeout, stderr)
+		result, printText, observed = abandon, func() { printRunAbandon(stdout, abandon) }, err == nil || len(abandon.ErrorCodes) != 0
 	}
-	code := 0
 	if err != nil {
+		code = 1
 		fmt.Fprintf(stderr, "reploy runs %s error: %v\n", action, err)
+	}
+	if !observed {
 		failure := runsErrorV1{Schema: "runs-error-v1", Operation: action, ErrorCodes: []string{runsErrorCode(options.Dir, err)}}
 		if options.RunID != "" {
 			failure.RunID = &options.RunID
 		}
-		result, printText, code = failure, func() {}, 1
+		result, printText = failure, func() {}
 	}
 	if !options.JSON {
 		printText()
@@ -148,10 +144,13 @@ func runsErrorCode(dir string, err error) string {
 
 func parseDockerRunsOptions(action string, args []string) (dockerRunsOptions, error) {
 	options := dockerRunsOptions{Dir: dockerdeploy.DefaultDeploymentDir, Timeout: defaultRunsReadTimeout}
+	if action == "stop" || action == "abandon" {
+		options.Timeout = defaultRunsControlTimeout
+	}
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
 		name, value, inline := strings.Cut(arg, "=")
-		if name == "--dir" || action != "stop" && (name == "--format" || name == "--timeout") {
+		if name == "--dir" || name == "--format" || name == "--timeout" {
 			if !inline {
 				var ok bool
 				if value, ok = optionValue(args, &index); !ok {
@@ -163,12 +162,12 @@ func parseDockerRunsOptions(action string, args []string) (dockerRunsOptions, er
 		case name == "--dir":
 			options.Dir = value
 			options.DirExplicit = true
-		case name == "--format" && action != "stop":
+		case name == "--format":
 			if value != "text" && value != "json" {
 				return dockerRunsOptions{}, fmt.Errorf("--format must be text or json")
 			}
 			options.JSON = value == "json"
-		case name == "--timeout" && action != "stop":
+		case name == "--timeout":
 			timeout, err := time.ParseDuration(value)
 			if err != nil || timeout <= 0 {
 				return dockerRunsOptions{}, fmt.Errorf("--timeout must be a positive duration such as 10s")
@@ -176,6 +175,8 @@ func parseDockerRunsOptions(action string, args []string) (dockerRunsOptions, er
 			options.Timeout = timeout
 		case arg == "--all" && action == "list":
 			options.All = true
+		case arg == "--acknowledge-unverified" && action == "abandon":
+			options.Acknowledge = true
 		default:
 			if strings.HasPrefix(arg, "-") {
 				return dockerRunsOptions{}, fmt.Errorf("unknown option: %s", arg)
@@ -199,6 +200,9 @@ func parseDockerRunsOptions(action string, args []string) (dockerRunsOptions, er
 		if err := deploy.ValidateLiveRunIDV1(options.RunID); err != nil {
 			return dockerRunsOptions{}, err
 		}
+	}
+	if action == "abandon" && !options.Acknowledge {
+		return dockerRunsOptions{}, fmt.Errorf("--acknowledge-unverified is required: a delayed container can still appear, and you must then remove it")
 	}
 	return options, nil
 }
@@ -251,6 +255,20 @@ func printRunObservation(output io.Writer, run dockerdeploy.RunObservationV1) {
 	_ = writer.Flush()
 }
 
+func printRunStop(output io.Writer, stop dockerdeploy.RunStopV1) {
+	if stop.Result == nil {
+		fmt.Fprintf(output, "%s: unavailable; no record shows whether it ran\n", stop.RunID)
+		return
+	}
+	fmt.Fprintf(output, "%s: %s; process=%s; cleanup=%s\n", stop.RunID, stop.Action, stop.Result.ProcessState, stop.Result.CleanupState)
+}
+
+func printRunAbandon(output io.Writer, abandon dockerdeploy.RunAbandonV1) {
+	if abandon.ManagementReleased {
+		fmt.Fprintf(output, "%s: abandoned; cleanup unverified\n", abandon.RunID)
+	}
+}
+
 func runText(value *string) string {
 	if value == nil {
 		return "-"
@@ -268,7 +286,8 @@ func runNumber(value *int) string {
 func printRunsShortUsage(output io.Writer) {
 	fmt.Fprintln(output, "Usage: reploy [--docker-timeout DURATION] runs list [--dir DIR] [--all] [--format text|json] [--timeout DURATION]")
 	fmt.Fprintln(output, "       reploy [--docker-timeout DURATION] runs inspect RUN_ID [--dir DIR] [--format text|json] [--timeout DURATION]")
-	fmt.Fprintln(output, "       reploy [--docker-timeout DURATION] runs stop RUN_ID [--dir DIR]")
+	fmt.Fprintln(output, "       reploy [--docker-timeout DURATION] runs stop RUN_ID [--dir DIR] [--format text|json] [--timeout DURATION]")
+	fmt.Fprintln(output, "       reploy [--docker-timeout DURATION] runs abandon RUN_ID --acknowledge-unverified [--dir DIR] [--format text|json] [--timeout DURATION]")
 	fmt.Fprintln(output, "Run 'reploy runs --help' for live-run help.")
 }
 
@@ -276,23 +295,33 @@ func printRunsHelp(output io.Writer) {
 	fmt.Fprint(output, strings.TrimLeft(`
 Usage: reploy [--docker-timeout DURATION] runs list [OPTIONS]
        reploy [--docker-timeout DURATION] runs inspect RUN_ID [OPTIONS]
-       reploy [--docker-timeout DURATION] runs stop RUN_ID [--dir DIR]
+       reploy [--docker-timeout DURATION] runs stop RUN_ID [OPTIONS]
+       reploy [--docker-timeout DURATION] runs abandon RUN_ID --acknowledge-unverified [OPTIONS]
 
-List, inspect or stop app commands and shell sessions. List and inspect change
-nothing. Finished app commands stay in a bounded history.
+List, inspect, stop or abandon app commands and shell sessions. List and inspect
+change nothing. Finished app commands stay in a bounded history.
 
 Commands:
   list            List active and waiting runs in queue order
   inspect RUN_ID  Show one run, and ask Docker about its container
-  stop RUN_ID     Stop an active run or remove a waiting run from the queue
+  stop RUN_ID     Stop and clean up a run, or cancel a waiting one
+  abandon RUN_ID  Stop tracking an app whose container was never confirmed
 
 An orphaned run lost its Reploy client. Its container may still be running.
+Repeat a stop that did not complete. It continues and never starts work.
+
+Abandon is only for an app run that stop cannot settle, because Docker never
+confirmed whether it created the container. Reploy then forgets the run without
+proof of cleanup. A delayed container can still appear, and you must remove it.
 
 Options:
   --dir DIR           Deployment directory, default current deployment or reploy-staging
   --all               With list, also show unresolved and finished runs
-  --format FORMAT     With list or inspect, print text (default) or json
-  --timeout DURATION  With list or inspect, limit the whole request, default 10s
+  --format FORMAT     Print text (default) or json
+  --timeout DURATION  Limit the whole request, default 10s for list and inspect,
+                      30s for stop and abandon
+  --acknowledge-unverified
+                      Required by abandon
   -h, --help          Show live-run help
 `, "\n"))
 }

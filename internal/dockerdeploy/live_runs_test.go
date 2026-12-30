@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,14 @@ func queuedRunsV1(t *testing.T, dir string) []deploy.LiveRunV1 {
 		t.Fatal(err)
 	}
 	return queue.Runs
+}
+
+// stopRunForTestV1 sends every engine command to run.
+func stopRunForTestV1(t *testing.T, dir string, id string, dockerTimeout time.Duration, run commandRunner) (RunStopV1, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	return stopRunV1(ctx, dir, id, dockerTimeout, nil, runControlBackendV1{acquire: deploy.AcquireOperationLock, run: run, legacy: run, now: time.Now})
 }
 
 func TestStopLiveRunV1CancelsWaiterWithoutDockerAndPromotesFairly(t *testing.T) {
@@ -50,14 +59,11 @@ func TestStopLiveRunV1CancelsWaiterWithoutDockerAndPromotesFairly(t *testing.T) 
 		t.Fatal(err)
 	}
 	dockerCalls := 0
-	result, err := stopLiveRunV1(t.Context(), dir, firstWaiter.ID, 0, liveRunsBackendV1{
-		acquire: deploy.AcquireOperationLock,
-		removeContainer: func(CommandSpec, RunOptions) error {
-			dockerCalls++
-			return nil
-		},
+	result, err := stopRunForTestV1(t, dir, firstWaiter.ID, 0, func(CommandSpec, RunOptions) error {
+		dockerCalls++
+		return nil
 	})
-	if err != nil || !result.Found || result.Run.Status != deploy.LiveRunStatusWaitingV1 || dockerCalls != 0 {
+	if err != nil || !result.Complete || result.Action != RunActionCanceledV1 || dockerCalls != 0 {
 		t.Fatalf("waiter stop = %#v, calls=%d, error=%v", result, dockerCalls, err)
 	}
 	runs := queuedRunsV1(t, dir)
@@ -89,38 +95,20 @@ func TestStopLiveRunV1RemovesActiveContainerBeforePromotingWaiter(t *testing.T) 
 		t.Fatal(err)
 	}
 	order := []string{}
-	result, err := stopLiveRunV1(t.Context(), dir, active.ID, 7*time.Second, liveRunsBackendV1{
-		acquire: deploy.AcquireOperationLock,
-		removeContainer: func(spec CommandSpec, options RunOptions) error {
-			order = append(order, "docker")
-			want := TemporaryContainerCleanupCommand("demo-run-0000000000000001")
-			if !reflect.DeepEqual(spec, want) || options.DockerPreflightTimeout != 7*time.Second {
-				t.Fatalf("container removal = %#v, %#v", spec, options)
-			}
-			return nil
-		},
+	result, err := stopRunForTestV1(t, dir, active.ID, 7*time.Second, func(spec CommandSpec, options RunOptions) error {
+		order = append(order, "docker")
+		want := TemporaryContainerCleanupCommand("demo-run-0000000000000001")
+		if !reflect.DeepEqual(spec, want) || options.DockerPreflightTimeout != 7*time.Second {
+			t.Fatalf("container removal = %#v, %#v", spec, options)
+		}
+		return nil
 	})
-	if err != nil || !result.Found || result.Run.Container == "" || !reflect.DeepEqual(order, []string{"docker"}) {
+	if err != nil || !result.Complete || result.Action != RunActionStoppedV1 || *result.Result.Assurance != "legacy-unverified" || !reflect.DeepEqual(order, []string{"docker"}) {
 		t.Fatalf("active stop = %#v, order=%v, error=%v", result, order, err)
 	}
 	runs := queuedRunsV1(t, dir)
 	if len(runs) != 1 || runs[0].ID != waiter.ID || runs[0].Status != deploy.LiveRunStatusReadyV1 {
 		t.Fatalf("promoted waiter = %#v", runs)
-	}
-}
-
-func TestLiveRunContainerTargetsV1NamesOnlyTheCreatedAppContainer(t *testing.T) {
-	run := deploy.LiveRunV1{ID: "run-0000000000000001", Kind: deploy.LiveRunKindAppV1}
-	queue := deploy.LiveRunQueueV1{AppInvocations: []deploy.AppInvocationV1{
-		{RunID: run.ID, ContainerName: "demo-" + run.ID},
-		{RunID: "run-0000000000000002", ContainerID: strings.Repeat("b", 64)},
-	}}
-	if targets := liveRunContainerTargetsV1(queue, run); len(targets) != 0 {
-		t.Fatalf("targets before the container ID is known = %v", targets)
-	}
-	queue.AppInvocations[0].ContainerID = strings.Repeat("a", 64)
-	if targets := liveRunContainerTargetsV1(queue, run); !reflect.DeepEqual(targets, []string{strings.Repeat("a", 64)}) {
-		t.Fatalf("targets = %v", targets)
 	}
 }
 
@@ -149,17 +137,14 @@ func TestStopLiveRunV1PinsControlledSessionContainersToRecordedEndpointAndRetain
 	}
 
 	calls := []CommandSpec{}
-	result, err := stopLiveRunV1(t.Context(), dir, run.ID, 7*time.Second, liveRunsBackendV1{
-		acquire: deploy.AcquireOperationLock,
-		removeContainer: func(spec CommandSpec, options RunOptions) error {
-			if options.DockerPreflightTimeout != 7*time.Second {
-				t.Fatalf("Docker timeout = %s", options.DockerPreflightTimeout)
-			}
-			calls = append(calls, spec)
-			return nil
-		},
+	result, err := stopRunForTestV1(t, dir, run.ID, 7*time.Second, func(spec CommandSpec, options RunOptions) error {
+		if options.DockerPreflightTimeout != 7*time.Second {
+			t.Fatalf("Docker timeout = %s", options.DockerPreflightTimeout)
+		}
+		calls = append(calls, spec)
+		return nil
 	})
-	if err != nil || !result.Found || result.Run.ID != run.ID {
+	if err != nil || !result.Complete || result.Action != RunActionStoppedV1 || *result.Result.Assurance != "controlled-session" {
 		t.Fatalf("controlled-session stop = %#v, %v", result, err)
 	}
 	wantCalls := []CommandSpec{
@@ -204,14 +189,12 @@ func TestStopLiveRunV1SkipsUnrecordedControlledSessionContainerIDs(t *testing.T)
 	}
 
 	calls := []CommandSpec{}
-	result, err := stopLiveRunV1(t.Context(), dir, run.ID, 0, liveRunsBackendV1{
-		acquire: deploy.AcquireOperationLock,
-		removeContainer: func(spec CommandSpec, _ RunOptions) error {
-			calls = append(calls, spec)
-			return nil
-		},
+	result, err := stopRunForTestV1(t, dir, run.ID, 0, func(spec CommandSpec, _ RunOptions) error {
+		calls = append(calls, spec)
+		return nil
 	})
-	if err != nil || !result.Found {
+	// The workload container may still appear, so this stop is not complete.
+	if err == nil || result.Complete || result.Action != RunActionStoppedV1 || !slices.Equal(result.ErrorCodes, []string{"cleanup-pending"}) {
 		t.Fatalf("partial-ownership stop = %#v, %v", result, err)
 	}
 	want := []CommandSpec{
@@ -248,17 +231,14 @@ func TestStopLiveRunV1PreservesControlledSessionOnPartialCleanupFailure(t *testi
 
 	want := errors.New("controller cleanup failed")
 	calls := []CommandSpec{}
-	result, err := stopLiveRunV1(t.Context(), dir, run.ID, 7*time.Second, liveRunsBackendV1{
-		acquire: deploy.AcquireOperationLock,
-		removeContainer: func(spec CommandSpec, _ RunOptions) error {
-			calls = append(calls, spec)
-			if len(calls) == 2 {
-				return want
-			}
-			return nil
-		},
+	result, err := stopRunForTestV1(t, dir, run.ID, 7*time.Second, func(spec CommandSpec, _ RunOptions) error {
+		calls = append(calls, spec)
+		if len(calls) == 2 {
+			return want
+		}
+		return nil
 	})
-	if !errors.Is(err, want) || !result.Found || result.Run.ID != run.ID {
+	if !errors.Is(err, want) || !result.Found || result.Complete || !slices.Equal(result.ErrorCodes, []string{"container-cleanup-failed"}) {
 		t.Fatalf("partial controlled-session cleanup = %#v, %v", result, err)
 	}
 	wantCalls := []CommandSpec{
@@ -305,14 +285,11 @@ func TestStopLiveRunV1ReportsReadyReservationAsWaitingWithoutDocker(t *testing.T
 	}
 
 	dockerCalls := 0
-	result, err := stopLiveRunV1(t.Context(), dir, ready.ID, 0, liveRunsBackendV1{
-		acquire: deploy.AcquireOperationLock,
-		removeContainer: func(CommandSpec, RunOptions) error {
-			dockerCalls++
-			return nil
-		},
+	result, err := stopRunForTestV1(t, dir, ready.ID, 0, func(CommandSpec, RunOptions) error {
+		dockerCalls++
+		return nil
 	})
-	if err != nil || !result.Found || result.Run.Status != deploy.LiveRunStatusWaitingV1 || dockerCalls != 0 {
+	if err != nil || !result.Complete || result.Action != RunActionCanceledV1 || dockerCalls != 0 {
 		t.Fatalf("ready stop = %#v, calls=%d, error=%v", result, dockerCalls, err)
 	}
 	if runs := queuedRunsV1(t, dir); len(runs) != 0 {
@@ -322,11 +299,12 @@ func TestStopLiveRunV1ReportsReadyReservationAsWaitingWithoutDocker(t *testing.T
 
 func TestStopLiveRunV1IsIdempotentForAbsentRunAndPreservesQueueOnDockerFailure(t *testing.T) {
 	dir := t.TempDir()
-	result, err := StopLiveRunV1(t.Context(), dir, "run-0000000000000099", 0)
-	if err != nil || result.Found {
+	refuse := func(CommandSpec, RunOptions) error { return errors.New("unexpected engine command") }
+	result, err := stopRunForTestV1(t, dir, "run-0000000000000099", 0, refuse)
+	if err != nil || result.Found || result.Complete || result.Result != nil {
 		t.Fatalf("absent stop = %#v, %v", result, err)
 	}
-	if _, err := StopLiveRunV1(t.Context(), dir, "invalid", 0); err == nil || !strings.Contains(err.Error(), "run ID") {
+	if _, err := stopRunForTestV1(t, dir, "invalid", 0, refuse); err == nil || !strings.Contains(err.Error(), "run ID") {
 		t.Fatalf("invalid ID error = %v", err)
 	}
 
@@ -346,10 +324,7 @@ func TestStopLiveRunV1IsIdempotentForAbsentRunAndPreservesQueueOnDockerFailure(t
 		t.Fatal(err)
 	}
 	want := errors.New("daemon denied removal")
-	result, err = stopLiveRunV1(context.Background(), dir, active.ID, 0, liveRunsBackendV1{
-		acquire:         deploy.AcquireOperationLock,
-		removeContainer: func(CommandSpec, RunOptions) error { return want },
-	})
+	result, err = stopRunForTestV1(t, dir, active.ID, 0, func(CommandSpec, RunOptions) error { return want })
 	if !errors.Is(err, want) || !result.Found {
 		t.Fatalf("failed active stop = %#v, %v", result, err)
 	}
@@ -379,9 +354,11 @@ func TestStopLiveRunV1PreservesAutomaticRecoveryReport(t *testing.T) {
 	if err := operation.Unlock(); err != nil {
 		t.Fatal(err)
 	}
-	result, err := StopLiveRunV1(t.Context(), dir, target.ID, 0)
-	if err != nil || !result.Found || result.Run.ID != target.ID ||
-		len(result.Recovery.Removed) != 1 || result.Recovery.Removed[0].Run.ID != abandoned.ID {
-		t.Fatalf("stop recovery result = %#v, %v", result, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var notice strings.Builder
+	result, err := StopRunV1(ctx, dir, target.ID, 0, &notice)
+	if err != nil || !result.Complete || !strings.Contains(notice.String(), "skipped abandoned") || !strings.Contains(notice.String(), abandoned.ID) {
+		t.Fatalf("stop recovery result = %#v, %q, %v", result, notice.String(), err)
 	}
 }

@@ -792,6 +792,14 @@ func (daemon *appDaemonV1) run(spec CommandSpec, options RunOptions) error {
 	return nil
 }
 
+// refuseControl answers identity requests and refuses to stop or remove.
+func (daemon *appDaemonV1) refuseControl(spec CommandSpec, options RunOptions) error {
+	if spec.Args[0] == "info" {
+		return daemon.run(spec, options)
+	}
+	return errors.New("engine refused")
+}
+
 // owner returns ownership in phase and, unless state is empty, its container.
 func (daemon *appDaemonV1) owner(t *testing.T, number int, phase, started, state string) deploy.AppInvocationV1 {
 	t.Helper()
@@ -1265,8 +1273,7 @@ func TestRunAdmittedAppContainerV1KeepsRecordedStopWhenInterrupted(t *testing.T)
 		fixture.daemon.mutex.Lock()
 		fixture.daemon.containers[createdAppIDV1].state = "running"
 		fixture.daemon.mutex.Unlock()
-		refuse := func(CommandSpec, RunOptions) error { return errors.New("engine refused") }
-		if _, err := stopLiveRunV1(t.Context(), fixture.dir, fixture.owner.RunID, 0, liveRunsBackendV1{acquire: deploy.AcquireOperationLock, removeContainer: refuse}); err == nil {
+		if _, err := stopRunForTestV1(t, fixture.dir, fixture.owner.RunID, 0, fixture.daemon.refuseControl); err == nil {
 			t.Error("runs stop hid its failure")
 		}
 		interrupt()
@@ -1329,8 +1336,13 @@ func TestRunAdmittedAppContainerV1DeferralKeepsStopAndIdentityFailure(t *testing
 		want    error
 	}{
 		{"recorded stop", func(t *testing.T, fixture *admittedAppFixtureV1) {
-			refuse := func(CommandSpec, RunOptions) error { return errors.New("engine refused") }
-			_, _ = stopLiveRunV1(t.Context(), fixture.dir, fixture.owner.RunID, 0, liveRunsBackendV1{acquire: deploy.AcquireOperationLock, removeContainer: refuse})
+			// The app is still running when the stop fails, and ends later.
+			container := fixture.daemon.containers[createdAppIDV1]
+			container.state = "running"
+			if _, err := stopRunForTestV1(t, fixture.dir, fixture.owner.RunID, 0, fixture.daemon.refuseControl); err == nil {
+				t.Error("runs stop hid its failure")
+			}
+			container.state = "exited"
 		}, true, ErrLiveRunStoppedV1},
 		{"another engine answers", func(_ *testing.T, fixture *admittedAppFixtureV1) { fixture.daemon.id = "daemon-two" }, false, errAppOwnershipMismatchV1},
 	} {
@@ -1739,14 +1751,13 @@ func TestRunAdmittedAppContainerV1AcceptsAnotherActorsSettlement(t *testing.T) {
 		}, []string{"create", "start --attach", "container rm"}},
 		{"stopped by its run ID", func(t *testing.T, fixture *admittedAppFixtureV1, operation *deploy.OperationLock) {
 			_ = operation.Unlock()
-			result, err := stopLiveRunV1(t.Context(), fixture.dir, fixture.owner.RunID, 0,
-				liveRunsBackendV1{acquire: deploy.AcquireOperationLock, removeContainer: fixture.runPinned(t)})
-			if err != nil || !result.Found || len(fixture.daemon.containers) != 0 {
+			result, err := stopRunForTestV1(t, fixture.dir, fixture.owner.RunID, 0, fixture.runPinned(t))
+			if err != nil || !result.Complete || result.Action != RunActionStoppedV1 || len(fixture.daemon.containers) != 0 {
 				t.Errorf("stop = %+v, %v, containers %v", result, err, fixture.daemon.containers)
 			}
-		}, []string{"create", "container rm", "start --attach"}},
+		}, []string{"create", "container stop", "container rm", "start --attach"}},
 		{"stopped by forced control", func(t *testing.T, fixture *admittedAppFixtureV1, operation *deploy.OperationLock) {
-			runs, err := stopActiveLiveRunsForControlV1(t.Context(), operation, 0, fixture.runPinned(t))
+			runs, err := stopLiveRunsForControlV1(t.Context(), operation, 0, nil, fixture.runPinned(t))
 			if err != nil || len(runs) != 1 || len(fixture.daemon.containers) != 0 {
 				t.Errorf("forced stop = %+v, %v, containers %v", runs, err, fixture.daemon.containers)
 			}
@@ -1758,7 +1769,7 @@ func TestRunAdmittedAppContainerV1AcceptsAnotherActorsSettlement(t *testing.T) {
 				}
 				return nil
 			}
-			if _, err := stopActiveLiveRunsForControlV1(t.Context(), operation, 0, fixture.runPinned(t)); err == nil {
+			if _, err := stopLiveRunsForControlV1(t.Context(), operation, 0, nil, fixture.runPinned(t)); err == nil {
 				t.Error("forced control hid its removal failure")
 			}
 			fixture.daemon.before = nil

@@ -28,8 +28,12 @@ func recoverLiveRunQueueV1(
 	notice io.Writer,
 	removeContainer commandRunner,
 ) (deploy.LiveRunRecoveryV1, error) {
+	timeout := liveRunRecoveryCleanupTimeoutV1
+	if deadline, bounded := ctx.Deadline(); bounded {
+		timeout = min(timeout, time.Until(deadline))
+	}
 	return recoverLiveRunQueueWithinV1(
-		ctx, operation, notice, removeContainer, liveRunRecoveryCleanupTimeoutV1,
+		ctx, operation, notice, removeContainer, timeout,
 		func(ctx context.Context) (string, error) {
 			return verifiedLocalDockerEndpointV1(ctx, CommandSpec{Name: "docker"}, defaultDockerPreflightTimeout)
 		},
@@ -175,12 +179,7 @@ func recoverAppInvocationsV1(ctx context.Context, operation *deploy.OperationLoc
 			remaining = nil
 			break
 		}
-		if owner.RetentionAt == "" {
-			if _, err := operation.RecordAppInvocationV1(next); err != nil {
-				return err
-			}
-		}
-		if _, err := operation.SettleAppInvocationV1(owner.RunID); err != nil {
+		if err := retireFinishedAppRunV1(operation, next); err != nil {
 			return err
 		}
 		pruneNeeded = true
@@ -226,8 +225,7 @@ func recoverAppInvocationsV1(ctx context.Context, operation *deploy.OperationLoc
 		if deferred == nil {
 			result, deferred, err = settleAppContainerV1(operation, opened.engine, owner, reasons...)
 		} else {
-			result.ReasonCodes = append(reasons, appDeferralReasonsV1(deferred)...)
-			result, err = operation.RecordAppInvocationV1(result)
+			result, err = recordAppDeferralV1(operation, owner, deferred, reasons)
 		}
 		if err != nil {
 			return err
@@ -250,6 +248,24 @@ func recoverAppInvocationsV1(ctx context.Context, operation *deploy.OperationLoc
 		}
 	}
 	return nil
+}
+
+// retireFinishedAppRunV1 records and retires what finishAppRunWithoutEngineV1
+// completed. Facts with a retention time are already final.
+func retireFinishedAppRunV1(operation *deploy.OperationLock, finished deploy.AppInvocationV1) error {
+	if finished.RetentionAt == "" {
+		if _, err := operation.RecordAppInvocationV1(finished); err != nil {
+			return err
+		}
+	}
+	_, err := operation.SettleAppInvocationV1(finished.RunID)
+	return err
+}
+
+// recordAppDeferralV1 keeps a run whose engine could not be used.
+func recordAppDeferralV1(operation *deploy.OperationLock, owner deploy.AppInvocationV1, cause error, reasons []string) (deploy.AppInvocationV1, error) {
+	owner.ReasonCodes = slices.Concat(reasons, appDeferralReasonsV1(cause))
+	return operation.RecordAppInvocationV1(owner)
 }
 
 func lostAppRunReasonsV1(owner deploy.AppInvocationV1, boot string) []string {

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -242,8 +243,8 @@ func settleAppContainerV1(operation *deploy.OperationLock, engine *appEngineV1, 
 			return owner, nil, err
 		}
 		if obs.State == "running" {
-			// No grace period: recovery shares two seconds among all runs.
-			stopErr := control(CommandSpec{Name: "docker", Args: []string{"container", "stop", "-t", "0", owner.ContainerID}})
+			// Recovery gives no grace: it shares two seconds among all runs.
+			stopErr := control(containerStopWithinCommandV1(owner.ContainerID, engine.grace))
 			if obs, observeErr = engine.observe(owner); observeErr != nil {
 				return retain(errors.Join(observeErr, stopErr))
 			}
@@ -279,6 +280,11 @@ func settleAppContainerV1(operation *deploy.OperationLock, engine *appEngineV1, 
 	}
 	_, err = operation.SettleAppInvocationV1(owner.RunID)
 	return owner, nil, err
+}
+
+func containerStopWithinCommandV1(container string, grace time.Duration) CommandSpec {
+	seconds := strconv.Itoa(max(0, int(grace/time.Second)))
+	return CommandSpec{Name: "docker", Args: []string{"container", "stop", "-t", seconds, container}}
 }
 
 // finishAppRunV1 adds the terminal facts that obs supports. Without a control

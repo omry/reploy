@@ -1,0 +1,2 @@
+kind: Added
+body: "`reploy runs stop` now verifies the container before and after it stops an app run, keeps the exit code, reports what remains, and ends within `--timeout` (30 seconds by default). Add `reploy runs abandon` for an app run whose container was never confirmed. Forced restart, stop, uninstall and staging removal share 30 seconds to stop all runs, and refuse if one cannot be stopped. Removing or uninstalling a deployment refuses while an app run is unsettled."
