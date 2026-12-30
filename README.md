@@ -153,6 +153,22 @@ reploy install --scope user --to "$PWD/omegaconf-inspector-installed"
 Read the [app installation guide](https://reploy.cli.dev/docs/install-an-app)
 for the full staging and install workflow.
 
+## Find a run after its terminal is gone
+
+Reploy records each `reploy app` command. After a lost connection or a crash you
+can still find the run, see its result if the engine reported one, and stop it:
+
+```bash
+reploy app --run-id-file ./attempt-1.runid config check
+reploy runs inspect "$(cat ./attempt-1.runid)"
+reploy runs stop "$(cat ./attempt-1.runid)"
+```
+
+Use a new file for each attempt. If the lost app still runs, the next
+`reploy app` for the same deployment ends it. See
+[App runs](https://reploy.cli.dev/docs/app-runs) for JSON output, time limits,
+history and what Reploy cannot know.
+
 ## Documentation
 
 Read the [Reploy documentation](https://reploy.cli.dev/docs/intro) for the
