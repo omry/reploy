@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -867,6 +868,33 @@ func TestRecoverLiveRunQueueV1SettlesLostAppRuns(t *testing.T) {
 	again, _ := appRunFactsV1(t, operation)
 	if !reflect.DeepEqual(again, live) || len(daemon.commands) != commands || notice.Len() != 0 {
 		t.Errorf("second recovery = %+v, commands %v, notice %q", again, daemon.commands[commands:], notice.String())
+	}
+}
+
+// Runs recorded with each kind of engine ID can share an endpoint. This engine
+// answers as the kind it was asked for, so a wrong check retains a run.
+func TestRecoverLiveRunQueueV1ChecksTheRecordedKindOfEngineID(t *testing.T) {
+	daemon := newAppDaemonV1(t)
+	const storage = "podman-storage:/var/lib/containers/storage"
+	running, yes := deploy.AppRunPhaseRunningV1, deploy.AppRunStartedYesV1
+	docker, podman := daemon.owner(t, 1, running, yes, "running"), daemon.owner(t, 2, running, yes, "running")
+	podman.DaemonID = storage
+	operation := commitAppOwnersV1(t, docker, podman)
+	run := func(spec CommandSpec, options RunOptions) error {
+		if spec.Args[0] == "info" {
+			daemon.mutex.Lock()
+			if daemon.id, daemon.podman = docker.DaemonID, false; spec.Args[2] != "{{.ID}}" {
+				daemon.id, daemon.podman = storage, true
+			}
+			daemon.mutex.Unlock()
+		}
+		return daemon.run(spec, options)
+	}
+	if _, err := recoverLiveRunQueueWithinV1(t.Context(), operation, io.Discard, run, 20*time.Second, nil); err != nil {
+		t.Fatal(err)
+	}
+	if live, retired := appRunFactsV1(t, operation); len(live) != 0 || len(retired) != 2 || len(daemon.containers) != 0 {
+		t.Fatalf("live %+v, retired %+v, containers %v", live, retired, daemon.containers)
 	}
 }
 

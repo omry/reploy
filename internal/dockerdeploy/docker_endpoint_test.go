@@ -316,13 +316,68 @@ func TestResolveAppEngineV1ExplainsRefusal(t *testing.T) {
 	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "unix:///run/docker.sock")
 	for _, test := range []struct{ name, script, want string }{
-		{"unstable ID", "echo id-$$", "a different ID for each request, as Podman does"},
+		{"unstable ID", "echo id-$$", "app commands need local Podman on Linux or an engine with a stable ID"},
 		{"engine error", "echo 'permission denied: docker.sock' >&2; exit 1", "permission denied: docker.sock"},
 		{"no answer", "exec sleep 8", "did not respond within 300ms"},
 	} {
 		spec := CommandSpec{Name: writeFakeCommand(t, t.TempDir(), "docker", "#!/bin/sh\n"+test.script+"\n", "")}
 		if _, _, err := resolveAppEngineV1(t.Context(), spec, 300*time.Millisecond); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%s: %v", test.name, err)
+		}
+	}
+}
+
+func TestResolveAppEngineV1RecordsPodmanStorage(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("local Podman requires Linux")
+	}
+	const podman = `{"Version":"6.1.4","Os":"linux","Components":[{"Name":"Podman Engine","Version":"6.1.4"}]}`
+	const refusal = "app commands need local Podman on Linux or an engine with a stable ID"
+	version := ""
+	daemon := newAppDaemonV1(t)
+	daemon.version = func(w http.ResponseWriter, r *http.Request) {
+		if version == "" {
+			<-r.Context().Done()
+		}
+		_, _ = w.Write([]byte(version))
+	}
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", daemon.endpoint)
+	// Like Podman, the client prints a new ID for each request.
+	spec := CommandSpec{Name: writeFakeCommand(t, t.TempDir(), "docker", `#!/bin/sh
+case "$*" in
+'info --format {{.ID}}') echo "id-$$" ;;
+'info --format podman-storage:{{.DockerRootDir}}') echo "podman-storage:$APP_TEST_STORAGE" ;;
+*) exit 1 ;;
+esac
+`, "")}
+	for _, test := range []struct {
+		name, storage string
+		version       string
+		want, refusal string
+	}{
+		{"Podman", "/srv/pod man/storage", podman, "podman-storage:/srv/pod man/storage", ""},
+		{"no storage directory", "", podman, "", "did not return its storage directory"},
+		{"relative storage directory", "storage", podman, "", "did not return its storage directory"},
+		{"another engine", "/storage", `{"Version":"1.0.0","Os":"linux","Components":[{"Name":"Engine","Version":"1.0.0"}]}`, "", refusal},
+		{"ambiguous engine", "/storage", `{"Version":"6.1.4","Os":"linux","Components":[{"Name":"Podman Engine","Version":"6.1.4"},{"Name":"Engine","Version":"1.0.0"}]}`, "", refusal},
+		{"no version answer", "/storage", "", "", "did not respond within 1s"},
+	} {
+		version = test.version
+		t.Setenv("APP_TEST_STORAGE", test.storage)
+		timeout := 10 * time.Second
+		if version == "" {
+			timeout = time.Second
+		}
+		endpoint, id, err := resolveAppEngineV1(t.Context(), spec, timeout)
+		if test.refusal != "" {
+			if err == nil || !strings.Contains(err.Error(), test.refusal) || endpoint != "" || id != "" {
+				t.Errorf("%s: resolve = %q, %q, %v", test.name, endpoint, id, err)
+			}
+			continue
+		}
+		if err != nil || endpoint != daemon.endpoint || id != test.want {
+			t.Errorf("%s: resolve = %q, %q, %v", test.name, endpoint, id, err)
 		}
 	}
 }
