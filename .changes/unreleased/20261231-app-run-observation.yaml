@@ -1,0 +1,2 @@
+kind: Added
+body: Add `reploy runs inspect RUN_ID` and `reploy runs list --all`, with text and JSON output, to show app runs after their client is gone. `reploy runs list` no longer cleans up lost runs. The next command that changes the deployment still does.

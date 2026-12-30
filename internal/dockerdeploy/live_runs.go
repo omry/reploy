@@ -3,7 +3,6 @@ package dockerdeploy
 import (
 	"context"
 	"fmt"
-	"io"
 	"path/filepath"
 	"time"
 
@@ -21,64 +20,11 @@ type liveRunsBackendV1 struct {
 	removeContainer commandRunner
 }
 
-func ListLiveRunsV1(ctx context.Context, deploymentDir string) ([]deploy.LiveRunV1, error) {
-	return listLiveRunsV1(ctx, deploymentDir, nil, liveRunsBackendV1{acquire: deploy.AcquireOperationLock})
-}
-
-func ListLiveRunsWithNoticeV1(ctx context.Context, deploymentDir string, notice io.Writer) ([]deploy.LiveRunV1, error) {
-	return listLiveRunsV1(ctx, deploymentDir, notice, liveRunsBackendV1{acquire: deploy.AcquireOperationLock})
-}
-
 func StopLiveRunV1(ctx context.Context, deploymentDir string, id string, dockerPreflightTimeout time.Duration) (LiveRunStopResultV1, error) {
 	return stopLiveRunV1(ctx, deploymentDir, id, dockerPreflightTimeout, liveRunsBackendV1{
 		acquire:         deploy.AcquireOperationLock,
 		removeContainer: runCommand,
 	})
-}
-
-func listLiveRunsV1(ctx context.Context, deploymentDir string, notice io.Writer, backend liveRunsBackendV1) (runs []deploy.LiveRunV1, err error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("list live runs requires a context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if deploymentDir == "" {
-		return nil, fmt.Errorf("list live runs requires a deployment directory")
-	}
-	if backend.acquire == nil {
-		return nil, fmt.Errorf("list live runs requires a complete backend")
-	}
-	dir, err := filepath.Abs(deploymentDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve live run deployment directory: %w", err)
-	}
-	operation, err := backend.acquire(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if unlockErr := operation.Unlock(); err == nil && unlockErr != nil {
-			err = unlockErr
-		}
-	}()
-	if _, err := recoverLiveRunQueueV1(ctx, operation, notice, nil); err != nil {
-		return nil, err
-	}
-	queue, _, err := operation.ReadLiveRunQueueV1()
-	if err != nil {
-		return nil, err
-	}
-	runs = make([]deploy.LiveRunV1, 0, len(queue.Runs))
-	for _, entry := range queue.Runs {
-		if entry.Kind != deploy.LiveRunKindControlV1 {
-			if entry.Status == deploy.LiveRunStatusReadyV1 {
-				entry.Status = deploy.LiveRunStatusWaitingV1
-			}
-			runs = append(runs, entry)
-		}
-	}
-	return runs, nil
 }
 
 func stopLiveRunV1(

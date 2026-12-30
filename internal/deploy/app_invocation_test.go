@@ -402,6 +402,10 @@ func TestReadAppRunSnapshotV1ObservesWithoutMutation(t *testing.T) {
 	queue.Runs = []LiveRunV1{liveRunFixture(held, false)}
 	queue.Runs[0].Status = LiveRunStatusActiveV1
 	queue.AppInvocations = []AppInvocationV1{appOwnerFixtureV1(t, held), appOwnerFixtureV1(t, released), appOwnerFixtureV1(t, missing)}
+	const leftover, session = "run-00000000000000ee", "run-00000000000000ef"
+	queue.ControlledSessions = []ControlledSessionOwnershipV1{controlledSessionOwnershipFixtureV1(dir, session, "g")}
+	queue.ControlledSessions[0].BootSession = queue.AppInvocations[0].BootSession
+	queue.Cleanup = []LiveRunContainerCleanupV1{{Container: "old", RunID: leftover, Kind: LiveRunKindShellV1, Name: "shell", Reason: LiveRunRecoveryAbandonedOwnerV1}}
 	if err := lock.CommitLiveRunQueueV1(queue); err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +422,7 @@ func TestReadAppRunSnapshotV1ObservesWithoutMutation(t *testing.T) {
 	if unlockErr := reader.Unlock(); err != nil || unlockErr != nil {
 		t.Fatal(errors.Join(err, unlockErr))
 	}
-	want := map[string]QueueEntryLeaseStateV1{held: QueueEntryLeaseHeldV1, released: QueueEntryLeaseReleasedV1, missing: QueueEntryLeaseMissingV1}
+	want := map[string]QueueEntryLeaseStateV1{held: QueueEntryLeaseHeldV1, released: QueueEntryLeaseReleasedV1, missing: QueueEntryLeaseMissingV1, leftover: QueueEntryLeaseMissingV1, session: QueueEntryLeaseMissingV1}
 	if !reflect.DeepEqual(snapshot.Leases, want) || !reflect.DeepEqual(snapshot.Queue, queue) || len(snapshot.History.Records) != 1 {
 		t.Fatalf("snapshot = %#v", snapshot)
 	}
