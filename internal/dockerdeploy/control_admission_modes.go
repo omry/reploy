@@ -2,6 +2,7 @@ package dockerdeploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -148,18 +149,23 @@ func admitControlOperationV1(
 	}
 
 	if input.Mode == ControlAdmissionDrainV1 || input.Mode == ControlAdmissionForceV1 {
-		_, result.CanceledRuns, err = operation.CancelWaitingLiveRunsV1()
+		result.CanceledRuns, err = cancelWaitingLiveRunsForControlV1(operation)
 		if err != nil {
 			_, releaseErr := releaseControlAdmissionLockV1(operation, err)
 			return result, releaseLeaseOnError(releaseErr)
 		}
 	}
 	if input.Mode == ControlAdmissionForceV1 {
-		result.StoppedRuns, err = stopActiveLiveRunsForControlV1(ctx, operation, input.DockerPreflightTimeout, backend.removeContainer)
+		result.StoppedRuns, err = stopLiveRunsForControlV1(ctx, operation, input.DockerPreflightTimeout, input.Notice, backend.removeContainer)
 		if err != nil {
 			_, releaseErr := releaseControlAdmissionLockV1(operation, err)
 			return result, releaseLeaseOnError(releaseErr)
 		}
+	}
+
+	if len(result.CanceledRuns)+len(result.StoppedRuns) != 0 {
+		// Settled runs left the queue, so no later recovery retries this.
+		pruneAppRunHistoryV1(operation, input.Notice)
 	}
 
 	wait := input.Mode == ControlAdmissionWaitV1 || input.Mode == ControlAdmissionDrainV1
@@ -237,50 +243,89 @@ func validControlAdmissionModeV1(mode ControlAdmissionModeV1) bool {
 	}
 }
 
-func stopActiveLiveRunsForControlV1(
+// cancelWaitingLiveRunsForControlV1 also settles the canceled apps. Their
+// clients only learn about it later, and removal needs every app settled.
+func cancelWaitingLiveRunsForControlV1(operation *deploy.OperationLock) ([]deploy.LiveRunV1, error) {
+	queue, canceled, err := operation.CancelWaitingLiveRunsV1()
+	if err != nil {
+		return nil, err
+	}
+	for _, run := range canceled {
+		if owner, found := appOwnerV1(queue, run.ID); found {
+			// A waiting app has no container, so this needs no engine.
+			if _, _, deferred, err := stopAppRunV1(context.Background(), operation, owner, 0, 0, nil); err != nil || deferred != nil {
+				return canceled, fmt.Errorf("settle canceled app run %s: %w", run.ID, errors.Join(err, deferred))
+			}
+		}
+	}
+	return canceled, nil
+}
+
+// stopLiveRunsForControlV1 ends every active run and every app that lost its
+// client, within one time limit. The runs share the first half for ending by
+// themselves. The second half stays for forced removal and records. Each settled
+// run stays settled if another one fails, so a retry continues with the rest.
+func stopLiveRunsForControlV1(
 	ctx context.Context,
 	operation *deploy.OperationLock,
 	dockerPreflightTimeout time.Duration,
+	notice io.Writer,
 	removeContainer commandRunner,
 ) ([]deploy.LiveRunV1, error) {
 	queue, _, err := operation.ReadLiveRunQueueV1()
 	if err != nil {
 		return nil, err
 	}
-	active := []deploy.LiveRunV1{}
+	targets := []deploy.LiveRunV1{}
 	for _, entry := range queue.Runs {
 		if entry.Kind != deploy.LiveRunKindControlV1 && entry.Status == deploy.LiveRunStatusActiveV1 {
-			active = append(active, entry)
+			targets = append(targets, entry)
 		}
 	}
-	stopped := []deploy.LiveRunV1{}
-	for _, run := range active {
-		control, app := removeContainer, false
-		if owner, found := createdAppOwnerV1(queue, run.ID); found {
-			app = true
-			if control, err = controlAppContainerV1(operation, owner, removeContainer); err != nil {
-				return stopped, err
-			}
+	for _, owner := range queue.AppInvocations {
+		if _, scheduled := findLiveRunV1(queue, owner.RunID); !scheduled {
+			targets = append(targets, deploy.LiveRunV1{ID: owner.RunID, Kind: deploy.LiveRunKindAppV1, Name: owner.CommandName})
 		}
-		options := RunOptions{Context: ctx, DockerPreflightTimeout: dockerPreflightTimeout}
-		for _, container := range liveRunContainerTargetsV1(queue, run) {
-			err := control(TemporaryContainerStopCommand(container), options)
-			if err == nil && app {
-				// An app container has no --rm, so its stop does not remove it.
-				err = control(TemporaryContainerCleanupCommand(container), options)
+	}
+	graceEnd := time.Now().Add(controlSettlementTimeoutV1 / 2)
+	ctx, cancel := context.WithTimeout(ctx, controlSettlementTimeoutV1-dockerProbeWaitDelayV1)
+	defer cancel()
+	stopped := []deploy.LiveRunV1{}
+	var unsettled error
+	for index, run := range targets {
+		grace := time.Until(graceEnd) / time.Duration(len(targets)-index)
+		if owner, found := appOwnerV1(queue, run.ID); found {
+			_, _, deferred, err := stopAppRunV1(ctx, operation, owner, min(runStopGraceV1, grace), dockerPreflightTimeout, removeContainer)
+			switch {
+			case err != nil:
+				return stopped, fmt.Errorf("stop app run %s: %w", run.ID, err)
+			case errors.Is(deferred, errAppCreateUncertainV1):
+				// Nothing exists to stop. This must not disable the lifecycle
+				// commands, and removal still refuses until the run is settled.
+				writeAppRunWarningV1(notice, "app run %s is unresolved: %v", run.ID, deferred)
+			case deferred != nil:
+				unsettled = errors.Join(unsettled, fmt.Errorf("stop app run %s: %w", run.ID, deferred))
+			default:
+				stopped = append(stopped, run)
 			}
+			continue
+		}
+		containers := liveRunContainerTargetsV1(queue, run)
+		for _, container := range containers {
+			stop := containerStopWithinCommandV1(container, min(runStopGraceV1, grace/time.Duration(len(containers))))
+			err := removeContainer(stop, RunOptions{Context: ctx, DockerPreflightTimeout: dockerPreflightTimeout, waitDelay: dockerProbeWaitDelayV1})
 			if err != nil && !isMissingContainerCleanupError(err) {
-				return stopped, fmt.Errorf("stop live run container %q: %w", container, err)
+				return stopped, errors.Join(unsettled, fmt.Errorf("stop live run container %q: %w", container, err))
 			}
 		}
 		_, removed, err := operation.RemoveLiveRunV1(run.ID)
-		if err != nil {
-			return stopped, err
+		if err == nil && !removed {
+			err = fmt.Errorf("active live run %q disappeared while the operation lock was held", run.ID)
 		}
-		if !removed {
-			return stopped, fmt.Errorf("active live run %q disappeared while the operation lock was held", run.ID)
+		if err != nil {
+			return stopped, errors.Join(unsettled, err)
 		}
 		stopped = append(stopped, run)
 	}
-	return stopped, nil
+	return stopped, unsettled
 }

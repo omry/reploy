@@ -172,6 +172,9 @@ func runProviderUninstallV1(
 			return err
 		}
 	}
+	if err := requireNoAppRunsV1(operation); err != nil {
+		return err
+	}
 	writeProviderBuildProgress(input.RunOptions.Progress, "stopping installed service")
 	writeProviderBuildProgress(input.RunOptions.Progress, "removing runtime resources")
 	if err := backend.execute(ctx, operation, plan, input.RunOptions); err != nil {
