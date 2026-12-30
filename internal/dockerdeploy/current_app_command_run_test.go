@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/omry/reploy/internal/blueprint"
 	"github.com/omry/reploy/internal/deploy"
@@ -25,11 +29,11 @@ func TestRunCurrentAppCommandV1OrdersStaleCheckOutputGateAndContainer(t *testing
 	order := []string{}
 	backend := currentAppCommandRunTestBackend(t, dir, current, planned, &order)
 	originalExecution := backend.execution
-	backend.execution = func(plan DockerExecutionPlan, command ResolvedEnvironmentCommand, output *transientOutputMount, runID string, interactive bool, tty bool) (TransientContainerExecutionV1, error) {
+	backend.execution = func(plan DockerExecutionPlan, command ResolvedEnvironmentCommand, output *transientOutputMount, owner deploy.AppInvocationV1, interactive bool, tty bool) (TransientContainerExecutionV1, error) {
 		if output == nil || !interactive || !tty {
 			t.Fatalf("execution input = %#v, interactive=%t, tty=%t", output, interactive, tty)
 		}
-		return originalExecution(plan, command, output, runID, interactive, tty)
+		return originalExecution(plan, command, output, owner, interactive, tty)
 	}
 	var stdout bytes.Buffer
 
@@ -60,11 +64,11 @@ func TestRunCurrentAppCommandV1SelectsGracefulCancellationOnlyForNativeCommands(
 			return ResolvedEnvironmentCommand{Name: "export", Native: native, Argv: []string{"/opt/demo"}}, nil
 		}
 		original := backend.runAdmitted
-		backend.runAdmitted = func(ctx context.Context, dir string, operation *deploy.OperationLock, id string, execution TransientContainerExecutionV1, options RunOptions) error {
+		backend.runAdmitted = func(ctx context.Context, dir string, operation *deploy.OperationLock, owner deploy.AppInvocationV1, execution TransientContainerExecutionV1, options RunOptions) (bool, error) {
 			if options.gracefulCancellation != native {
 				t.Fatalf("native=%t graceful cancellation=%t", native, options.gracefulCancellation)
 			}
-			return original(ctx, dir, operation, id, execution, options)
+			return original(ctx, dir, operation, owner, execution, options)
 		}
 		if err := runCurrentAppCommandV1(t.Context(), CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}, RunOptions: RunOptions{Stdin: strings.NewReader("input"), Stdout: io.Discard}}, backend); err != nil {
 			t.Fatal(err)
@@ -105,7 +109,7 @@ func TestRunCurrentAppCommandV1PreservesTerminalStreamsAndLabelsOtherOutput(t *t
 			}
 			terminal := tc.stdin && tc.tty
 			const content = "\x1b[?1049h\x1b[2J\x1b[Hscreen\rupdated\n\x1b[?1049l\n"
-			backend.runAdmitted = func(_ context.Context, _ string, _ *deploy.OperationLock, _ string, _ TransientContainerExecutionV1, options RunOptions) error {
+			backend.runAdmitted = func(_ context.Context, _ string, _ *deploy.OperationLock, _ deploy.AppInvocationV1, _ TransientContainerExecutionV1, options RunOptions) (bool, error) {
 				if options.Stdin != stdin {
 					t.Fatal("stdin was replaced")
 				}
@@ -114,10 +118,10 @@ func TestRunCurrentAppCommandV1PreservesTerminalStreamsAndLabelsOtherOutput(t *t
 				}
 				for _, output := range []io.Writer{options.Stdout, options.Stderr} {
 					if _, err := io.WriteString(output, content); err != nil {
-						return err
+						return false, err
 					}
 				}
-				return nil
+				return false, nil
 			}
 			if err := runCurrentAppCommandV1(t.Context(), CurrentAppCommandRunInputV1{
 				DeploymentDir: dir, Arguments: []string{"export"}, TTY: tc.tty,
@@ -189,7 +193,7 @@ func TestRunCurrentAppCommandV1UsesEffectiveMountsForAdmissionAndExecution(t *te
 		}
 		return run(ctx, current)
 	}
-	backend.execution = func(plan DockerExecutionPlan, _ ResolvedEnvironmentCommand, _ *transientOutputMount, _ string, _ bool, _ bool) (TransientContainerExecutionV1, error) {
+	backend.execution = func(plan DockerExecutionPlan, _ ResolvedEnvironmentCommand, _ *transientOutputMount, _ deploy.AppInvocationV1, _ bool, _ bool) (TransientContainerExecutionV1, error) {
 		order = append(order, "execution")
 		assertWritable("execution", plan)
 		return TransientContainerExecutionV1{Container: "demo-run-0000000000000001"}, nil
@@ -264,9 +268,9 @@ func TestRunCurrentAppCommandV1AbortsReservedOutputAfterContainerFailure(t *test
 	order := []string{}
 	backend := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{Docker: DockerExecutionPlan{ContainerName: "demo"}}, &order)
 	want := errors.New("container failed")
-	backend.runAdmitted = func(context.Context, string, *deploy.OperationLock, string, TransientContainerExecutionV1, RunOptions) error {
+	backend.runAdmitted = func(context.Context, string, *deploy.OperationLock, deploy.AppInvocationV1, TransientContainerExecutionV1, RunOptions) (bool, error) {
 		order = append(order, "run admitted")
-		return want
+		return false, want
 	}
 	err := runCurrentAppCommandV1(t.Context(), CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}}, backend)
 	if err == nil || !strings.Contains(err.Error(), "app command failed") {
@@ -282,9 +286,9 @@ func TestRunCurrentAppCommandV1DoesNotPublishOutputAfterIntentionalStop(t *testi
 	current, _ := runtimeCurrentBuildFixture(t)
 	order := []string{}
 	backend := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{Docker: DockerExecutionPlan{ContainerName: "demo"}}, &order)
-	backend.runAdmitted = func(context.Context, string, *deploy.OperationLock, string, TransientContainerExecutionV1, RunOptions) error {
+	backend.runAdmitted = func(context.Context, string, *deploy.OperationLock, deploy.AppInvocationV1, TransientContainerExecutionV1, RunOptions) (bool, error) {
 		order = append(order, "run admitted")
-		return ErrLiveRunStoppedV1
+		return false, ErrLiveRunStoppedV1
 	}
 	err := runCurrentAppCommandV1(t.Context(), CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}}, backend)
 	if !errors.Is(err, ErrLiveRunStoppedV1) {
@@ -338,6 +342,249 @@ func TestRunCurrentAppCommandV1RejectsGenerationChangeAfterAdmission(t *testing.
 	}
 	if !containsRuntimeObservationStep(order, "abort output") || containsRuntimeObservationStep(order, "execution", "run admitted", "publish output") {
 		t.Fatalf("generation change lifecycle = %v", order)
+	}
+	live, retired := appCommandRunFactsV1(t, dir)
+	if run := retired["run-0000000000000001"].Run; len(live) != 0 || !slices.Equal(run.ReasonCodes, []string{"generation-changed"}) {
+		t.Fatalf("live %+v, recorded %+v", live, run)
+	}
+}
+
+// appCommandRunFactsV1 reads the runs that a finished app command left.
+func appCommandRunFactsV1(t *testing.T, dir string) (map[string]deploy.AppInvocationV1, map[string]deploy.RunHistoryRecordV1) {
+	t.Helper()
+	operation, err := deploy.AcquireOperationLock(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer operation.Unlock()
+	return appRunFactsV1(t, operation)
+}
+
+// The real runner and the command's error handling must agree: the CLI maps the
+// exit code and an interruption from this error.
+func TestRunCurrentAppCommandV1KeepsTheClientResult(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		client error
+		code   int
+		want   error
+	}{
+		{"exit code", dockerExitErrorV1(7), 7, nil},
+		{"interruption", fmt.Errorf("docker failed: %w", context.Canceled), -1, context.Canceled},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir, daemon := t.TempDir(), newAppDaemonV1(t)
+			current, _ := runtimeCurrentBuildFixture(t)
+			order := []string{}
+			backend := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{}, &order)
+			backend.await = AwaitLiveRunAdmissionWithNoticeV1
+			backend.execution = func(_ DockerExecutionPlan, command ResolvedEnvironmentCommand, _ *transientOutputMount, owner deploy.AppInvocationV1, interactive bool, tty bool) (TransientContainerExecutionV1, error) {
+				plan := DockerExecutionPlan{DeploymentDir: dir, ContainerName: "demo", Image: "demo:image",
+					Sandbox: newApplicationSandboxPlanV1(RuntimeUserPlan{UID: 1000, GID: 1000, DockerUser: "1000:1000"})}
+				return PlanAppContainerExecutionV1(plan, command, nil, owner, interactive, tty)
+			}
+			backend.runAdmitted = func(ctx context.Context, dir string, operation *deploy.OperationLock, owner deploy.AppInvocationV1, execution TransientContainerExecutionV1, options RunOptions) (bool, error) {
+				return runAdmittedAppContainerV1(ctx, dir, operation, owner, execution, options, appRunBackendV1{
+					acquire: deploy.AcquireOperationLock,
+					resolve: func(context.Context, CommandSpec, time.Duration) (string, string, error) {
+						return daemon.endpoint, daemon.id, nil
+					},
+					run: func(spec CommandSpec, options RunOptions) error {
+						err := daemon.run(spec, options)
+						if spec.Args[0] == "start" {
+							return test.client
+						}
+						return err
+					},
+					discoveryTimeout: 20 * time.Second, completionTimeout: 20 * time.Second,
+				})
+			}
+			err := runCurrentAppCommandV1(t.Context(), CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}}, backend)
+			var exit *exec.ExitError
+			if errors.As(err, &exit) != (test.code >= 0) || exit != nil && exit.ExitCode() != test.code || test.want != nil && !errors.Is(err, test.want) {
+				t.Fatalf("command error = %v", err)
+			}
+		})
+	}
+}
+
+func TestRunCurrentAppCommandV1RetiresUnadmittedRun(t *testing.T) {
+	const id, other = "run-0000000000000001", "run-0000000000000002"
+	for _, test := range []struct {
+		name, reason, want string
+		wait               bool
+		// queued runs while the app command waits in the queue.
+		queued func(*testing.T, string, context.CancelFunc)
+	}{
+		{name: "conflict", reason: "admission-conflict", want: "--wait"},
+		{name: "canceled wait", reason: "canceled-before-create", want: "canceled queued app command", wait: true,
+			queued: func(_ *testing.T, _ string, cancel context.CancelFunc) { cancel() }},
+		{name: "stopped in the queue", reason: "canceled-before-create", want: "may have been stopped", wait: true,
+			queued: func(t *testing.T, dir string, _ context.CancelFunc) {
+				backend := liveRunsBackendV1{acquire: deploy.AcquireOperationLock, removeContainer: func(CommandSpec, RunOptions) error { return nil }}
+				if result, err := stopLiveRunV1(t.Context(), dir, id, 0, backend); err != nil || !result.Found {
+					t.Errorf("stop = %+v, %v", result, err)
+				}
+			}},
+		{name: "deployment is busy again", want: "refused"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			current, _ := runtimeCurrentBuildFixture(t)
+			order := []string{}
+			backend := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{}, &order)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var busy *deploy.OperationLock
+			backend.await = func(ctx context.Context, dir string, operation *deploy.OperationLock, candidate deploy.LiveRunV1, wait bool, notice io.Writer) (*deploy.OperationLock, error) {
+				if test.reason == "" {
+					_ = operation.Unlock()
+					var err error
+					if busy, err = deploy.AcquireOperationLock(ctx, dir); err != nil {
+						t.Fatal(err)
+					}
+					return nil, errors.New("refused")
+				}
+				active := liveRunAdmissionFixtureV1(other, true)
+				holdLiveRunLeaseV1(t, operation, other)
+				if _, err := operation.AdmitLiveRunV1(active, false); err != nil {
+					t.Fatal(err)
+				}
+				return awaitLiveRunAdmissionV1(ctx, dir, operation, candidate, wait, notice, liveRunAdmissionBackendV1{
+					acquire: deploy.AcquireOperationLock,
+					wait: func(ctx context.Context) error {
+						test.queued(t, dir, cancel)
+						return ctx.Err()
+					},
+				})
+			}
+			err := runCurrentAppCommandV1(ctx, CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}, Wait: test.wait}, backend)
+			if err == nil || !strings.Contains(err.Error(), test.want) || !containsRuntimeObservationStep(order, "abort output") {
+				t.Fatalf("command error = %v, steps %v", err, order)
+			}
+			if test.reason == "" {
+				// The owner and its released lease file stay for recovery.
+				snapshot, err := busy.ReadAppRunSnapshotV1()
+				_ = busy.Unlock()
+				if err != nil || len(snapshot.Queue.AppInvocations) != 1 || snapshot.Leases[id] != deploy.QueueEntryLeaseReleasedV1 {
+					t.Fatalf("snapshot = %+v, %v", snapshot, err)
+				}
+				return
+			}
+			live, retired := appCommandRunFactsV1(t, dir)
+			run := retired[id].Run
+			if len(live) != 0 || run.Phase != deploy.AppRunPhaseCanceledV1 || !slices.Equal(run.ReasonCodes, []string{test.reason}) {
+				t.Fatalf("live %+v, recorded %+v", live, run)
+			}
+		})
+	}
+}
+
+func TestRunCurrentAppCommandV1RefusesMappedDeploymentBeforeItsRunIDFile(t *testing.T) {
+	dir := t.TempDir()
+	current, _ := runtimeCurrentBuildFixture(t)
+	order := []string{}
+	backend := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{}, &order)
+	state := mappedEntryPlanFixtureV1(t, "exact").Current.State
+	backend.readState = func(*deploy.OperationLock) (deploy.StateV1, bool, error) { return state, true, nil }
+	_, want := unmappedRuntimeDocumentForEntryV1(state, mappedApplicationCommandV1)
+	target := filepath.Join(t.TempDir(), "run.id")
+	if err := os.WriteFile(target, []byte("claimed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := runCurrentAppCommandV1(t.Context(), CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}, RunIDFile: target}, backend)
+	if want == nil || err == nil || !strings.Contains(err.Error(), want.Error()) || containsRuntimeObservationStep(order, "current", "run id") {
+		t.Fatalf("mapped refusal = %v, want %v, steps %v", err, want, order)
+	}
+}
+
+func TestRunCurrentAppCommandV1PublishesRunIDBeforeAdmission(t *testing.T) {
+	dir := t.TempDir()
+	current, _ := runtimeCurrentBuildFixture(t)
+	order := []string{}
+	backend := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{}, &order)
+	target := filepath.Join(t.TempDir(), "run.id")
+	originalAwait := backend.await
+	backend.await = func(ctx context.Context, gotDir string, operation *deploy.OperationLock, candidate deploy.LiveRunV1, wait bool, notice io.Writer) (*deploy.OperationLock, error) {
+		if content, err := os.ReadFile(target); err != nil || string(content) != candidate.ID+"\n" {
+			t.Errorf("run ID file before admission = %q, %v", content, err)
+		}
+		live, _ := appRunFactsV1(t, operation)
+		if owner := live[candidate.ID]; owner.Phase != deploy.AppRunPhaseAdmittingV1 || owner.CommandName != "export" ||
+			owner.GenerationReference != current.Generation.Reference || owner.BuildIdentity != string(current.Generation.BuildLockDigest) {
+			t.Errorf("owner before admission = %+v", owner)
+		}
+		return originalAwait(ctx, gotDir, operation, candidate, wait, notice)
+	}
+	input := CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}, RunIDFile: target,
+		RunOptions: RunOptions{Stdin: strings.NewReader("input"), Stdout: io.Discard}}
+	if err := runCurrentAppCommandV1(t.Context(), input, backend); err != nil {
+		t.Fatal(err)
+	}
+
+	// The same path cannot name a second run, and refusing it has no effect.
+	order = nil
+	err := runCurrentAppCommandV1(t.Context(), input, backend)
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("reused run ID file error = %v", err)
+	}
+	if want := []string{"acquire", "store", "state"}; !reflect.DeepEqual(order, want) {
+		t.Fatalf("refusal order = %v, want %v", order, want)
+	}
+}
+
+func TestRunCurrentAppCommandV1CancelsRunWhoseIDFileCannotBePublished(t *testing.T) {
+	dir := t.TempDir()
+	current, _ := runtimeCurrentBuildFixture(t)
+	order := []string{}
+	backend := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{}, &order)
+	target := filepath.Join(t.TempDir(), "run.id")
+	backend.newRunID = func(*deploy.OperationLock) (string, error) {
+		// Another caller claims the path after the first check.
+		return "run-0000000000000001", os.WriteFile(target, []byte("claimed\n"), 0o600)
+	}
+	err := runCurrentAppCommandV1(t.Context(), CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}, RunIDFile: target}, backend)
+	if err == nil || !strings.Contains(err.Error(), "publish run ID file") {
+		t.Fatalf("publication error = %v", err)
+	}
+	if !containsRuntimeObservationStep(order, "abort output") || containsRuntimeObservationStep(order, "admit", "run admitted", "publish output") {
+		t.Fatalf("publication failure lifecycle = %v", order)
+	}
+	live, retired := appCommandRunFactsV1(t, dir)
+	run := retired["run-0000000000000001"].Run
+	if len(live) != 0 || run.Phase != deploy.AppRunPhaseCanceledV1 || !slices.Contains(run.ReasonCodes, deploy.AppRunReasonIDFilePublicationFailedV1) {
+		t.Fatalf("live %+v, recorded %+v", live, run)
+	}
+	if content, err := os.ReadFile(target); err != nil || string(content) != "claimed\n" {
+		t.Fatalf("caller file = %q, %v", content, err)
+	}
+}
+
+func TestRunCurrentAppCommandV1KeepsLeaseFileOnlyWithOwnership(t *testing.T) {
+	for _, retained := range []bool{false, true} {
+		dir := t.TempDir()
+		current, _ := runtimeCurrentBuildFixture(t)
+		order := []string{}
+		backend := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{}, &order)
+		backend.runAdmitted = func(context.Context, string, *deploy.OperationLock, deploy.AppInvocationV1, TransientContainerExecutionV1, RunOptions) (bool, error) {
+			return retained, nil
+		}
+		if err := runCurrentAppCommandV1(t.Context(), CurrentAppCommandRunInputV1{DeploymentDir: dir, Arguments: []string{"export"}}, backend); err != nil {
+			t.Fatal(err)
+		}
+		operation, err := deploy.AcquireOperationLock(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := operation.ReadAppRunSnapshotV1()
+		_ = operation.Unlock()
+		want := deploy.QueueEntryLeaseMissingV1
+		if retained {
+			want = deploy.QueueEntryLeaseReleasedV1
+		}
+		if err != nil || snapshot.Leases["run-0000000000000001"] != want {
+			t.Fatalf("retained=%t leases = %v, %v", retained, snapshot.Leases, err)
+		}
 	}
 }
 
@@ -415,7 +662,7 @@ func currentAppCommandRunTestBackend(
 			}
 			return LiveRunConcurrencyDecisionV1{WritableMount: "--output-dir"}, nil
 		},
-		newRunID: func() (string, error) {
+		newRunID: func(*deploy.OperationLock) (string, error) {
 			*order = append(*order, "run id")
 			return "run-0000000000000001", nil
 		},
@@ -436,14 +683,14 @@ func currentAppCommandRunTestBackend(
 			}
 			return run(ctx, current)
 		},
-		execution: func(_ DockerExecutionPlan, _ ResolvedEnvironmentCommand, _ *transientOutputMount, runID string, _ bool, _ bool) (TransientContainerExecutionV1, error) {
+		execution: func(_ DockerExecutionPlan, _ ResolvedEnvironmentCommand, _ *transientOutputMount, owner deploy.AppInvocationV1, _ bool, _ bool) (TransientContainerExecutionV1, error) {
 			*order = append(*order, "execution")
-			return TransientContainerExecutionV1{Container: "demo-" + runID}, nil
+			return TransientContainerExecutionV1{Container: "demo-" + owner.RunID}, nil
 		},
-		runAdmitted: func(_ context.Context, gotDir string, operation *deploy.OperationLock, runID string, execution TransientContainerExecutionV1, options RunOptions) error {
+		runAdmitted: func(_ context.Context, gotDir string, operation *deploy.OperationLock, owner deploy.AppInvocationV1, execution TransientContainerExecutionV1, options RunOptions) (bool, error) {
 			*order = append(*order, "run admitted")
-			if gotDir != filepath.Clean(dir) || runID != "run-0000000000000001" || execution.Container != "demo-"+runID {
-				t.Fatalf("admitted execution = %q, %q, %#v", gotDir, runID, execution)
+			if gotDir != filepath.Clean(dir) || owner.RunID != "run-0000000000000001" || execution.Container != "demo-"+owner.RunID {
+				t.Fatalf("admitted execution = %q, %q, %#v", gotDir, owner.RunID, execution)
 			}
 			if err := operation.RequireHeld(); err != nil {
 				t.Fatalf("admitted operation lock = %v", err)
@@ -452,7 +699,7 @@ func currentAppCommandRunTestBackend(
 				t.Fatalf("run options = %#v", options)
 			}
 			_, err := io.WriteString(options.Stdout, "command output\n")
-			return err
+			return false, err
 		},
 	}
 }

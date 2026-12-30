@@ -206,6 +206,12 @@ func runCommandWithoutDockerPreflight(spec CommandSpec, options RunOptions) (res
 	return runCommandRaw(spec, options)
 }
 
+// commandNotDispatchedErrorV1 proves that a command ended before its process
+// started, so the engine cannot have received its request.
+type commandNotDispatchedErrorV1 struct{ error }
+
+func (failure commandNotDispatchedErrorV1) Unwrap() error { return failure.error }
+
 func runCommandRaw(spec CommandSpec, options RunOptions) (resultErr error) {
 	ctx := options.Context
 	if ctx == nil {
@@ -254,6 +260,9 @@ func runCommandRaw(spec CommandSpec, options RunOptions) (resultErr error) {
 		command.Stderr = stderr
 	}
 	if err := runWithOutputWaitV1(command, options.waitDelay); err != nil {
+		if command.Process == nil {
+			err = commandNotDispatchedErrorV1{err}
+		}
 		var result error
 		output := capturedOutput.String()
 		if capture != nil {

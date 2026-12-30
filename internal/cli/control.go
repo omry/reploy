@@ -109,7 +109,7 @@ func runEmbeddedControl(args []string, stdout io.Writer, stderr io.Writer, globa
 func embeddedControlAppArguments(dir string, args []string, deployedOnly bool) ([]string, bool, error) {
 	parsed, err := parseDockerAppOptions(args)
 	if err != nil {
-		if appOptionWasPresent(args, "--output-dir") || appOptionWasPresent(args, "--output-file") {
+		if appOptionWasPresent(args, "--output-dir") || appOptionWasPresent(args, "--output-file") || appOptionWasPresent(args, "--run-id-file") {
 			return nil, false, err
 		}
 		return nil, false, nil
@@ -126,6 +126,9 @@ func embeddedControlAppArguments(dir string, args []string, deployedOnly bool) (
 	}
 	if parsed.OutputFile != "" {
 		result = append(result, "--output-file", parsed.OutputFile)
+	}
+	if parsed.RunIDFile != "" {
+		result = append(result, "--run-id-file="+parsed.RunIDFile)
 	}
 	if parsed.Wait {
 		result = append(result, "--wait")
@@ -210,6 +213,7 @@ func printEmbeddedControlUsage(output io.Writer, context embeddedControlUsageCon
 		fmt.Fprintln(output, "app command options:")
 		fmt.Fprintln(output, "  --output-dir DIR")
 		fmt.Fprintln(output, "  --output-file FILE")
+		fmt.Fprintln(output, "  --run-id-file PATH")
 		fmt.Fprintln(output, "  --wait")
 	}
 	fmt.Fprintln(output, "lifecycle options:")

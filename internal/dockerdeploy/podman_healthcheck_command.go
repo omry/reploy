@@ -31,8 +31,11 @@ func runPodmanHealthcheckCompatibility(spec CommandSpec, options RunOptions, raw
 	probe, cancel := context.WithTimeout(ctx, effectiveDockerPreflightTimeout(options.DockerPreflightTimeout))
 	client, err := probePodmanHealthcheckClient(probe, endpoint)
 	cancel()
-	if err != nil || client == nil {
-		return err != nil, err
+	if err != nil {
+		return true, commandNotDispatchedErrorV1{err}
+	}
+	if client == nil {
+		return false, nil
 	}
 	defer client.http.CloseIdleConnections()
 	if composeIndex >= 0 {
@@ -40,7 +43,7 @@ func runPodmanHealthcheckCompatibility(spec CommandSpec, options RunOptions, raw
 	}
 	translated, err := preparePodmanSeccompCommand(spec)
 	if err != nil {
-		return true, err
+		return true, commandNotDispatchedErrorV1{err}
 	}
 	if spec.builtinSeccompIndex > 0 {
 		args = translated.Args
@@ -53,13 +56,13 @@ func runPodmanHealthcheckCompatibility(spec CommandSpec, options RunOptions, raw
 	if spec.builtinSeccompIndex > 0 {
 		command, err := podmanApplicationCommand(spec)
 		if err != nil {
-			return true, err
+			return true, commandNotDispatchedErrorV1{err}
 		}
 		identity, cancel := context.WithTimeout(ctx, effectiveDockerPreflightTimeout(options.DockerPreflightTimeout))
 		namespace, err = client.applicationUserNamespace(identity, command)
 		cancel()
 		if err != nil {
-			return true, err
+			return true, commandNotDispatchedErrorV1{err}
 		}
 	}
 	creation := options

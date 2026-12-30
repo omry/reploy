@@ -23,6 +23,7 @@ type AppCommandOptions struct {
 	DeployedOnly           bool
 	OutputDir              string
 	OutputFile             string
+	RunIDFile              string
 	Wait                   bool
 	Stdout                 io.Writer
 	Stderr                 io.Writer
@@ -61,6 +62,12 @@ var runCurrentShell = RunCurrentShellV1
 var colorRuntimeGOOS = runtime.GOOS
 
 type temporaryCommandRunner func(CommandSpec, RunOptions) error
+
+// A host interrupt ended the attached command.
+var (
+	errCommandInterruptedV1       = errors.New("interrupted")
+	errNativeCommandInterruptedV1 = fmt.Errorf("native app command %w", errCommandInterruptedV1)
+)
 
 type temporaryContainerCleanupFailureV1 struct {
 	runErr     error
@@ -138,7 +145,7 @@ func AppCommand(options AppCommandOptions) error {
 	return runCurrentAppCommand(ctx, CurrentAppCommandRunInputV1{
 		DeploymentDir: options.Dir, Arguments: append([]string(nil), options.CommandArgs...),
 		DeployedOnly: options.DeployedOnly, OutputDir: options.OutputDir, OutputFile: options.OutputFile,
-		Wait: options.Wait, Runtime: runtime, TTY: tty,
+		RunIDFile: options.RunIDFile, Wait: options.Wait, Runtime: runtime, TTY: tty,
 		RunOptions: RunOptions{Stdin: stdin, Stdout: options.Stdout, Stderr: options.Stderr, DockerPreflightTimeout: options.DockerPreflightTimeout},
 	})
 }
@@ -161,10 +168,6 @@ func validateCurrentAppCommandRequestV1(dir string, arguments []string, deployed
 }
 
 func appCommandError(err error) error {
-	message := err.Error()
-	if trimmed, ok := strings.CutPrefix(message, "docker failed: "); ok {
-		return fmt.Errorf("app command failed: %s", trimmed)
-	}
 	return fmt.Errorf("app command failed: %w", err)
 }
 
@@ -208,7 +211,8 @@ func runTemporaryContainerCommandWithCleanupHookV1(
 		// The attached engine CLI can also receive a terminal's process-group
 		// signal, or fail before the host cancellation notification is handled.
 		// Its failure does not prove that the container has stopped.
-		if runErr != nil && runOptions.gracefulCancellation {
+		// A caller with its own hook first checks whether the app still runs.
+		if runErr != nil && runOptions.gracefulCancellation && beforeCleanup == nil {
 			runErr = errors.Join(runErr, stopNativeCommandContainerV1(run, cleanupSpec, runOptions, parent))
 		}
 	case sig := <-signals:
@@ -217,9 +221,9 @@ func runTemporaryContainerCommandWithCleanupHookV1(
 		} else {
 			cancel()
 			if err := <-done; err != nil {
-				runErr = fmt.Errorf("interrupted by %s: %w", sig, err)
+				runErr = fmt.Errorf("%w by %s: %w", errCommandInterruptedV1, sig, err)
 			} else {
-				runErr = fmt.Errorf("interrupted by %s", sig)
+				runErr = fmt.Errorf("%w by %s", errCommandInterruptedV1, sig)
 			}
 		}
 	case <-parentDone:
@@ -265,7 +269,7 @@ func stopInterruptedNativeCommandV1(run temporaryCommandRunner, cleanupSpec Comm
 	stopErr := stopNativeCommandContainerV1(run, cleanupSpec, options, parent)
 	cancel()
 	attachedErr := <-done
-	return errors.Join(errors.New("native app command interrupted"), stopErr, attachedErr)
+	return errors.Join(errNativeCommandInterruptedV1, stopErr, attachedErr)
 }
 
 func stopNativeCommandContainerV1(run temporaryCommandRunner, cleanupSpec CommandSpec, options RunOptions, parent context.Context) error {
@@ -275,6 +279,7 @@ func stopNativeCommandContainerV1(run temporaryCommandRunner, cleanupSpec Comman
 		stopSpec.Args = TemporaryContainerStopCommand(cleanupSpec.Args[len(cleanupSpec.Args)-1]).Args
 		stopContext, stop := context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
 		options.Context, options.Stdin, options.Stdout, options.Stderr = stopContext, nil, nil, nil
+		options.waitDelay = dockerProbeWaitDelayV1
 		stopErr = run(stopSpec, options)
 		stop()
 		if stopErr != nil && isMissingContainerCleanupError(stopErr) {
