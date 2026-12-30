@@ -255,11 +255,20 @@ func stopActiveLiveRunsForControlV1(
 	}
 	stopped := []deploy.LiveRunV1{}
 	for _, run := range active {
+		control, app := removeContainer, false
+		if owner, found := createdAppOwnerV1(queue, run.ID); found {
+			app = true
+			if control, err = controlAppContainerV1(operation, owner, removeContainer); err != nil {
+				return stopped, err
+			}
+		}
+		options := RunOptions{Context: ctx, DockerPreflightTimeout: dockerPreflightTimeout}
 		for _, container := range liveRunContainerTargetsV1(queue, run) {
-			err := removeContainer(
-				TemporaryContainerStopCommand(container),
-				RunOptions{Context: ctx, DockerPreflightTimeout: dockerPreflightTimeout},
-			)
+			err := control(TemporaryContainerStopCommand(container), options)
+			if err == nil && app {
+				// An app container has no --rm, so its stop does not remove it.
+				err = control(TemporaryContainerCleanupCommand(container), options)
+			}
 			if err != nil && !isMissingContainerCleanupError(err) {
 				return stopped, fmt.Errorf("stop live run container %q: %w", container, err)
 			}
