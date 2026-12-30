@@ -1,0 +1,2 @@
+kind: Added
+body: Add `reploy app --run-id-file PATH` to record a new run ID before the app starts, and keep each app's result until Reploy records it. App commands now need a container engine that reports a stable ID, so they are refused on Podman.

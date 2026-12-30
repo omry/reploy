@@ -137,6 +137,11 @@ func stopLiveRunV1(
 			if err != nil {
 				return result, fmt.Errorf("bind controlled-session Docker endpoint for live run %q: %w", run.ID, err)
 			}
+		} else if owner, found := createdAppOwnerV1(queue, run.ID); found {
+			removeContainer, err = controlAppContainerV1(operation, owner, removeContainer)
+			if err != nil {
+				return result, err
+			}
 		}
 		for _, container := range liveRunContainerTargetsV1(queue, run) {
 			removeErr := removeContainer(
@@ -173,6 +178,26 @@ func controlledSessionOwnershipForLiveRunV1(
 	return deploy.ControlledSessionOwnershipV1{}, false
 }
 
+// controlAppContainerV1 records the stop before the engine acts, so an app that
+// then exits is never taken for a natural exit. It pins the recorded endpoint.
+func controlAppContainerV1(operation *deploy.OperationLock, owner deploy.AppInvocationV1, run commandRunner) (commandRunner, error) {
+	owner.ControlIntent = deploy.AppRunIntentStopV1
+	if _, err := operation.RecordAppInvocationV1(owner); err != nil {
+		return nil, fmt.Errorf("record stop of live run %q: %w", owner.RunID, err)
+	}
+	return commandRunnerForPinnedDockerEndpointV1(owner.Endpoint, run)
+}
+
+// createdAppOwnerV1 returns the owner of an app run whose container is known.
+func createdAppOwnerV1(queue deploy.LiveRunQueueV1, runID string) (deploy.AppInvocationV1, bool) {
+	for _, owner := range queue.AppInvocations {
+		if owner.RunID == runID && owner.ContainerID != "" {
+			return owner, true
+		}
+	}
+	return deploy.AppInvocationV1{}, false
+}
+
 // liveRunContainerTargetsV1 returns every exact container owned by a live run.
 // Workload-first ordering leaves the controller available to observe workload
 // termination for as long as possible. Controlled-session ownership remains
@@ -181,6 +206,9 @@ func liveRunContainerTargetsV1(queue deploy.LiveRunQueueV1, run deploy.LiveRunV1
 	targets := make([]string, 0, 2)
 	if run.Container != "" {
 		targets = append(targets, run.Container)
+	}
+	if owner, found := createdAppOwnerV1(queue, run.ID); found {
+		targets = append(targets, owner.ContainerID)
 	}
 	if ownership, found := controlledSessionOwnershipForLiveRunV1(queue, run.ID); found {
 		if ownership.Workload.ID != "" {
