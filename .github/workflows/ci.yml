@@ -106,6 +106,9 @@ jobs:
           python tools/build_reploy --target linux-amd64 --outdir "$RUNNER_TEMP/native-cancellation-bin"
           python tools/e2e/native_cancellation.py --reploy "$RUNNER_TEMP/native-cancellation-bin/linux-amd64/reploy" --output-dir "$REDEPLOY_CI_DOCKER_SCOPE/native-cancellation-evidence"
 
+      - name: Prove app run recovery through the packaged CLI
+        run: python tools/e2e/app_run_recovery.py --reploy "$RUNNER_TEMP/native-cancellation-bin/linux-amd64/reploy"
+
       - name: Stop pinned Docker integration daemon
         if: always()
         run: tools/ci/stop_pinned_docker.sh "$REDEPLOY_CI_DOCKER_SCOPE"
@@ -282,6 +285,12 @@ jobs:
         env:
           NO_UPDATE_NOTIFIER: "1"
         run: nox -s cli-smoke -- ${{ matrix.smoke_args }}
+
+      - name: Prove app run recovery through the packaged CLI
+        if: matrix.target == 'linux-arm64'
+        run: |
+          python tools/build_reploy --target linux-arm64 --outdir "$RUNNER_TEMP/app-run-recovery-bin"
+          python tools/e2e/app_run_recovery.py --reploy "$RUNNER_TEMP/app-run-recovery-bin/linux-arm64/reploy"
 
       - name: Prove complete native Bash ARM64 cases and current evidence
         if: matrix.target == 'linux-arm64'

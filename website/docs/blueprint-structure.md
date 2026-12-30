@@ -167,8 +167,22 @@ when all of their effective mounts are read-only. A command with any effective
 writable mount is exclusive: it waits for active read-only commands, and new
 read-only commands wait while it runs. The persistent workload does not
 participate in this command-admission queue. A blocked caller may use `--wait`
-to queue in FIFO order. `reploy runs list` and `reploy runs stop RUN_ID` inspect
-or stop active and waiting runs.
+to queue in FIFO order. `reploy runs list` and `reploy runs stop RUN_ID` show
+and stop runs. See [App runs](app-runs.md).
+
+## Run history
+
+```yaml
+environment:
+  settings:
+    run_history:
+      limit: 100
+      max_age: 30d
+```
+
+Both fields are optional. `limit` is the number of finished app runs to keep,
+from 0 to 1000, and defaults to 100. `max_age` has no default. See
+[History](app-runs.md#history) for its format.
 
 ## Installation
 

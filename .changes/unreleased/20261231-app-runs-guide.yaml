@@ -1,0 +1,2 @@
+kind: Docs
+body: Add a guide to app runs that covers run ID files, JSON results, time limits, history and runs whose container was never confirmed.
