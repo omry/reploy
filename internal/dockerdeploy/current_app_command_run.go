@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"time"
 
 	"github.com/omry/reploy/internal/blueprint"
 	"github.com/omry/reploy/internal/deploy"
@@ -19,6 +20,7 @@ type CurrentAppCommandRunInputV1 struct {
 	DeployedOnly  bool
 	OutputDir     string
 	OutputFile    string
+	RunIDFile     string
 	Wait          bool
 	Runtime       StagedProviderBuildRuntimeV1
 	TTY           bool
@@ -38,12 +40,12 @@ type currentAppCommandRunBackendV1 struct {
 	publishOutput func(*oneShotOutputSession) error
 	invocation    func(DockerExecutionPlan, string, *transientOutputMount) (RuntimeInvocationV1, error)
 	concurrency   func(blueprint.Document, DockerExecutionPlan, *transientOutputMount) (LiveRunConcurrencyDecisionV1, error)
-	newRunID      func() (string, error)
+	newRunID      func(*deploy.OperationLock) (string, error)
 	acquireLease  func(*deploy.OperationLock, string) (*deploy.QueueEntryLeaseV1, error)
 	await         func(context.Context, string, *deploy.OperationLock, deploy.LiveRunV1, bool, io.Writer) (*deploy.OperationLock, error)
 	runPublished  func(context.Context, PublishedRuntimeContainerInput, PublishedRuntimeContainerRunnerV1) error
-	execution     func(DockerExecutionPlan, ResolvedEnvironmentCommand, *transientOutputMount, string, bool, bool) (TransientContainerExecutionV1, error)
-	runAdmitted   func(context.Context, string, *deploy.OperationLock, string, TransientContainerExecutionV1, RunOptions) error
+	execution     func(DockerExecutionPlan, ResolvedEnvironmentCommand, *transientOutputMount, deploy.AppInvocationV1, bool, bool) (TransientContainerExecutionV1, error)
+	runAdmitted   func(context.Context, string, *deploy.OperationLock, deploy.AppInvocationV1, TransientContainerExecutionV1, RunOptions) (bool, error)
 }
 
 // RunCurrentAppCommandV1 runs one state-v1 app command against the exact
@@ -64,14 +66,16 @@ func RunCurrentAppCommandV1(ctx context.Context, input CurrentAppCommandRunInput
 		publishOutput: func(output *oneShotOutputSession) error { return output.publish() },
 		invocation:    CommandRuntimeInvocationV1,
 		concurrency:   PlanLiveRunConcurrencyV1,
-		newRunID:      deploy.NewLiveRunIDV1,
+		newRunID: func(operation *deploy.OperationLock) (string, error) {
+			return operation.AllocateAppRunIDV1()
+		},
 		acquireLease: func(operation *deploy.OperationLock, id string) (*deploy.QueueEntryLeaseV1, error) {
 			return operation.AcquireLiveRunLeaseV1(id)
 		},
 		await:        AwaitLiveRunAdmissionWithNoticeV1,
 		runPublished: RunPublishedRuntimeContainerV1,
-		execution:    PlanTransientContainerExecutionV1,
-		runAdmitted:  RunAdmittedTransientContainerV1,
+		execution:    PlanAppContainerExecutionV1,
+		runAdmitted:  RunAdmittedAppContainerV1,
 	})
 }
 
@@ -126,6 +130,11 @@ func runCurrentAppCommandV1(ctx context.Context, input CurrentAppCommandRunInput
 	if err != nil {
 		return fmt.Errorf("runtime blueprint: %w", err)
 	}
+	if input.RunIDFile != "" {
+		if err := deploy.CheckRunIDFileTargetV1(input.RunIDFile); err != nil {
+			return err
+		}
+	}
 	current, found, err := backend.loadCurrent(ctx, operation, store, document.Environment.ID, dir)
 	if err != nil {
 		return fmt.Errorf("runtime current build: %w", err)
@@ -176,7 +185,7 @@ func runCurrentAppCommandV1(ctx context.Context, input CurrentAppCommandRunInput
 	if err != nil {
 		return abort(err)
 	}
-	runID, err := backend.newRunID()
+	runID, err := backend.newRunID(operation)
 	if err != nil {
 		return abort(err)
 	}
@@ -184,11 +193,34 @@ func runCurrentAppCommandV1(ctx context.Context, input CurrentAppCommandRunInput
 	if err != nil {
 		return abort(fmt.Errorf("acquire app-command queue ownership: %w", err))
 	}
+	// Live ownership that outlives this command keeps its lease file.
+	retained := false
 	defer func() {
-		if leaseErr := lease.Release(); leaseErr != nil {
+		release := lease.Release
+		if retained {
+			release = lease.Close
+		}
+		if leaseErr := release(); leaseErr != nil {
 			err = errors.Join(err, fmt.Errorf("release app-command queue ownership: %w", leaseErr))
 		}
 	}()
+	owner, err := operation.AdmitAppInvocationV1(deploy.AppInvocationV1{
+		RunID: runID, CommandName: command.Name, Environment: document.Environment.ID,
+		GenerationReference: current.Generation.Reference, BuildIdentity: string(current.Generation.BuildLockDigest),
+	})
+	if err != nil {
+		return abort(err)
+	}
+	cancel := func(reason string, cause error) error {
+		kept, err := cancelAppRunBeforeCreateV1(operation, runID, reason, input.RunOptions.Stderr, cause)
+		retained = retained || kept
+		return err
+	}
+	if input.RunIDFile != "" {
+		if err := operation.PublishAppRunIDFileV1(input.RunIDFile, runID); err != nil {
+			return abort(cancel(deploy.AppRunReasonIDFilePublicationFailedV1, err))
+		}
+	}
 	candidate := deploy.LiveRunV1{
 		ID: runID, Kind: deploy.LiveRunKindAppV1, Name: command.Name,
 		GenerationReference: current.Generation.Reference,
@@ -198,10 +230,21 @@ func runCurrentAppCommandV1(ctx context.Context, input CurrentAppCommandRunInput
 	}
 	operation, err = backend.await(ctx, dir, operation, candidate, input.Wait, input.RunOptions.Stderr)
 	if err != nil {
+		reason := "canceled-before-create"
 		if errors.Is(err, deploy.ErrLiveRunConflict) {
+			reason = "admission-conflict"
 			err = liveRunConflictErrorV1(document.Environment.AllowConcurrent, concurrency.WritableMount)
 		}
-		return abort(err)
+		// Admission released the lock. If the deployment is busy again, keep the
+		// owner: the next command that changes it retires this unstarted run.
+		relock, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		var lockErr error
+		if operation, lockErr = backend.acquire(relock, dir); lockErr != nil {
+			retained = true
+			return abort(err)
+		}
+		return abort(cancel(reason, err))
 	}
 	runOptions := input.RunOptions
 	interactive := runOptions.Stdin != nil
@@ -227,22 +270,22 @@ func runCurrentAppCommandV1(ctx context.Context, input CurrentAppCommandRunInput
 	runErr := backend.runPublished(ctx, published, func(runCtx context.Context, gated CurrentBuild) error {
 		callbackEntered = true
 		if gated.Generation.Reference != candidate.GenerationReference {
-			return removeAdmittedTransientBeforeCreateV1(operation, runID, fmt.Errorf(
+			return cancel("generation-changed", fmt.Errorf(
 				"deployment generation changed while live run %q was waiting; retry the command", runID,
 			))
 		}
-		execution, err := backend.execution(commandDockerPlan, command, output.mount, runID, interactive, tty)
+		execution, err := backend.execution(commandDockerPlan, command, output.mount, owner, interactive, tty)
 		if err != nil {
-			return removeAdmittedTransientBeforeCreateV1(operation, runID, err)
+			return cancel("canceled-before-create", err)
 		}
 		options := runOptions
 		options.Context = runCtx
-		commandRunErr = backend.runAdmitted(runCtx, dir, operation, runID, execution, options)
+		retained, commandRunErr = backend.runAdmitted(runCtx, dir, operation, owner, execution, options)
 		return commandRunErr
 	})
 	if runErr != nil {
 		if !callbackEntered {
-			runErr = removeAdmittedTransientBeforeCreateV1(operation, runID, runErr)
+			runErr = cancel("canceled-before-create", runErr)
 		}
 		if commandRunErr != nil {
 			return abort(appCommandError(commandRunErr))

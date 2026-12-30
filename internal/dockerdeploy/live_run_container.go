@@ -9,12 +9,17 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/omry/reploy/internal/deploy"
 )
+
+var appContainerIDPatternV1 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type appContainerObservationV1 struct {
 	ID         string
@@ -202,6 +207,13 @@ func settleAppContainerV1(operation *deploy.OperationLock, engine *appEngineV1, 
 		})
 		return owner, cause, err
 	}
+	control := func(spec CommandSpec) error {
+		err := engine.run(spec, RunOptions{Context: engine.ctx, waitDelay: dockerProbeWaitDelayV1})
+		if err == nil || engine.ctx.Err() != nil || isMissingContainerCleanupError(err) {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", errAppControlRefusedV1, err)
+	}
 	obs, observeErr := engine.observe(owner)
 	if observeErr != nil {
 		return retain(observeErr)
@@ -209,7 +221,12 @@ func settleAppContainerV1(operation *deploy.OperationLock, engine *appEngineV1, 
 	if obs.State == "created" || obs.State == "running" {
 		if err := record(func(next *deploy.AppInvocationV1) {
 			next.ContainerID, next.CleanupState = obs.ID, deploy.AppRunCleanupPendingV1
-			next.ControlIntent = deploy.AppRunIntentStopV1
+			if next.ControlIntent == "" {
+				next.ControlIntent = deploy.AppRunIntentStopV1
+			}
+			if obs.State == "created" && next.Started != deploy.AppRunStartedYesV1 {
+				next.Started = deploy.AppRunStartedNoV1
+			}
 			if obs.State == "running" {
 				next.Started = deploy.AppRunStartedYesV1
 				if next.Phase != deploy.AppRunPhaseRunningV1 {
@@ -222,10 +239,9 @@ func settleAppContainerV1(operation *deploy.OperationLock, engine *appEngineV1, 
 		}
 		if obs.State == "running" {
 			// No grace period: recovery shares two seconds among all runs.
-			stopErr := engine.run(CommandSpec{Name: "docker", Args: []string{"container", "stop", "-t", "0", owner.ContainerID}},
-				RunOptions{Context: engine.ctx, waitDelay: dockerProbeWaitDelayV1})
+			stopErr := control(CommandSpec{Name: "docker", Args: []string{"container", "stop", "-t", "0", owner.ContainerID}})
 			if obs, observeErr = engine.observe(owner); observeErr != nil {
-				return retain(observeErr)
+				return retain(errors.Join(observeErr, stopErr))
 			}
 			if obs.State == "running" {
 				return retain(errors.Join(errors.New("container is still running after stop"), stopErr))
@@ -239,10 +255,9 @@ func settleAppContainerV1(operation *deploy.OperationLock, engine *appEngineV1, 
 		}); err != nil {
 			return owner, nil, err
 		}
-		removeErr := engine.run(TemporaryContainerCleanupCommand(owner.ContainerID),
-			RunOptions{Context: engine.ctx, waitDelay: dockerProbeWaitDelayV1})
+		removeErr := control(TemporaryContainerCleanupCommand(owner.ContainerID))
 		if obs, observeErr = engine.observe(owner); observeErr != nil {
-			return retain(observeErr)
+			return retain(errors.Join(observeErr, removeErr))
 		}
 		if obs.State != "absent" {
 			err := record(func(next *deploy.AppInvocationV1) {
@@ -296,12 +311,406 @@ func appDeferralReasonsV1(err error) []string {
 		return []string{"ownership-mismatch"}
 	case errors.Is(err, errAppCreateUncertainV1):
 		return []string{"uncertain-create"}
+	case errors.Is(err, errAppControlRefusedV1):
+		return []string{"container-cleanup-failed"}
 	case errors.Is(err, context.DeadlineExceeded):
 		return []string{"engine-timeout"}
 	case errors.Is(err, errAppEngineUnreachableV1):
 		return []string{"engine-unreachable"}
 	}
 	return []string{"container-cleanup-failed"}
+}
+
+type appRunBackendV1 struct {
+	acquire           func(context.Context, string) (*deploy.OperationLock, error)
+	resolve           func(context.Context, CommandSpec, time.Duration) (endpoint string, daemonID string, err error)
+	run               commandRunner
+	discoveryTimeout  time.Duration
+	completionTimeout time.Duration
+}
+
+// AppExitErrorV1 is an app's verified engine exit when the attached Docker
+// command reported something else.
+type AppExitErrorV1 struct{ Code int }
+
+func (failure AppExitErrorV1) Error() string { return fmt.Sprintf("exit status %d", failure.Code) }
+
+// RunAdmittedAppContainerV1 takes ownership of operation and runs one admitted
+// app. It records each step before the engine effect that follows it, releases
+// the lock for attached execution, then captures the result before removal.
+// retained reports that live ownership remains for a later mutating command.
+func RunAdmittedAppContainerV1(
+	ctx context.Context,
+	deploymentDir string,
+	operation *deploy.OperationLock,
+	owner deploy.AppInvocationV1,
+	execution TransientContainerExecutionV1,
+	options RunOptions,
+) (retained bool, err error) {
+	return runAdmittedAppContainerV1(ctx, deploymentDir, operation, owner, execution, options, appRunBackendV1{
+		acquire: deploy.AcquireOperationLock, resolve: resolveAppEngineV1, run: runCommandWithoutDockerPreflight,
+		// Each phase keeps room for the output wait of its last Docker command.
+		discoveryTimeout:  2*time.Second - dockerProbeWaitDelayV1,
+		completionTimeout: 30*time.Second - dockerProbeWaitDelayV1,
+	})
+}
+
+func runAdmittedAppContainerV1(
+	ctx context.Context,
+	deploymentDir string,
+	operation *deploy.OperationLock,
+	owner deploy.AppInvocationV1,
+	execution TransientContainerExecutionV1,
+	options RunOptions,
+	backend appRunBackendV1,
+) (retained bool, err error) {
+	runID := owner.RunID
+	refuse := func(cause error) (bool, error) {
+		return cancelAppRunBeforeCreateV1(operation, runID, "canceled-before-create", options.Stderr, cause)
+	}
+	if err := ctx.Err(); err != nil {
+		return refuse(err)
+	}
+	if err := ValidateTransientContainerExecutionV1(execution, runID); err != nil {
+		return refuse(err)
+	}
+	endpoint, daemonID, err := backend.resolve(ctx, execution.Create, options.DockerPreflightTimeout)
+	if err != nil {
+		return refuse(fmt.Errorf("identify Docker engine for app container: %w", err))
+	}
+	run, err := commandRunnerForPinnedDockerEndpointV1(endpoint, backend.run)
+	if err != nil {
+		return refuse(err)
+	}
+	owner.Endpoint, owner.DaemonID, owner.ContainerName = endpoint, daemonID, execution.Container
+	owner.Phase, owner.CleanupState = deploy.AppRunPhaseCreatingV1, deploy.AppRunCleanupPendingV1
+	if owner, err = operation.RecordAppInvocationV1(owner); err != nil {
+		return refuse(fmt.Errorf("record app container creation: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return refuse(err) // nothing was dispatched yet
+	}
+
+	// The container exists or may exist from here on, but it never started.
+	discard := func(cause error) (bool, error) {
+		discovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), backend.discoveryTimeout)
+		defer cancel()
+		owner.ControlIntent = deploy.AppRunIntentCancelV1
+		engine, openErr := openAppEngineV1(discovery, endpoint, run)
+		_, deferred, err := settleOwnedAppRunV1(operation, engine, openErr, owner, options.Stderr)
+		if deferred != nil {
+			writeAppRunWarningV1(options.Stderr, "app run %s: container cleanup is unresolved: %v", runID, deferred)
+		}
+		return deferred != nil || err != nil, releaseAdmittedTransientOperationV1(operation, errors.Join(cause, err))
+	}
+	id, err := createAppContainerV1(ctx, run, execution.Create, options)
+	if err != nil {
+		if createNotDispatchedV1(err) {
+			return refuse(err)
+		}
+		return discard(err)
+	}
+	owner.ContainerID = id
+	// The scheduling row stays without a container: only the owner names it.
+	starting := owner
+	starting.Phase, starting.Started = deploy.AppRunPhaseStartingV1, deploy.AppRunStartedUnknownV1
+	if starting, err = operation.RecordAppInvocationV1(starting); err != nil {
+		return discard(fmt.Errorf("record app container start: %w", err))
+	}
+	owner = starting
+
+	runErr := operation.Unlock()
+	if runErr != nil {
+		runErr = fmt.Errorf("release operation lock before app execution: %w", runErr)
+	} else {
+		start := execution.Start
+		start.Args = append(append([]string(nil), start.Args[:len(start.Args)-1]...), id)
+		startOptions := options
+		startOptions.Context = ctx
+		// An interruption stops the container here, without the deployment lock.
+		// Removal waits until the result is recorded.
+		var stopErr error
+		cleanup := TemporaryContainerCleanupCommand(id)
+		runErr = runTemporaryContainerCommandWithCleanupHookV1(
+			temporaryCommandRunner(run), start, cleanup, startOptions,
+			func(runErr error, _ func(context.Context) error) {
+				if appRunInterruptedV1(ctx, runErr) && !errors.Is(runErr, errNativeCommandInterruptedV1) {
+					stopErr = stopNativeCommandContainerV1(temporaryCommandRunner(run), cleanup, options, ctx)
+				}
+			},
+		)
+		if stopErr != nil {
+			writeAppRunWarningV1(options.Stderr, "app run %s: %v", runID, stopErr)
+		}
+	}
+	return completeAppRunV1(ctx, deploymentDir, run, owner, runErr, options.Stderr, backend)
+}
+
+func appRunInterruptedV1(ctx context.Context, runErr error) bool {
+	return errors.Is(runErr, errCommandInterruptedV1) || runErr != nil && ctx.Err() != nil
+}
+
+func createAppContainerV1(ctx context.Context, run commandRunner, create CommandSpec, options RunOptions) (string, error) {
+	stdout, stderr := newBoundedPortableToolProbeOutput(1024, nil), newBoundedPortableToolProbeOutput(commandOutputErrorLimit, nil)
+	err := run(create, RunOptions{Context: ctx, Stdout: stdout, Stderr: stderr, waitDelay: dockerProbeWaitDelayV1,
+		DockerPreflightTimeout: options.DockerPreflightTimeout})
+	id := strings.TrimRight(stdout.content.String(), "\r\n")
+	if err == nil && !appContainerIDPatternV1.MatchString(id) {
+		err = errors.New("Docker did not return a full container ID")
+	}
+	if err == nil {
+		return id, nil
+	}
+	if detail := trimmedCommandOutput(stderr.content.String()); detail != "" {
+		return "", fmt.Errorf("create app container: %w\ncommand output:\n%s", err, detail)
+	}
+	return "", fmt.Errorf("create app container: %w", err)
+}
+
+// createNotDispatchedV1 follows only single causes. A joined error can also hold
+// a failed follow-up removal, which proves nothing about the create request.
+func createNotDispatchedV1(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, found := err.(commandNotDispatchedErrorV1); found {
+			return true
+		}
+	}
+	return false
+}
+
+// settleOwnedAppRunV1 settles an app run from its own client. With engineErr,
+// engine is unusable and only the deferral is recorded.
+func settleOwnedAppRunV1(
+	operation *deploy.OperationLock,
+	engine *appEngineV1,
+	engineErr error,
+	owner deploy.AppInvocationV1,
+	notice io.Writer,
+) (result deploy.AppInvocationV1, deferred error, err error) {
+	if engineErr != nil {
+		owner.ReasonCodes = appDeferralReasonsV1(engineErr)
+		if owner.ContainerID == "" {
+			owner.ReasonCodes = append(owner.ReasonCodes, "uncertain-create")
+		}
+		result, err = operation.RecordAppInvocationV1(owner)
+		return result, engineErr, err
+	}
+	result, deferred, err = settleAppContainerV1(operation, engine, owner)
+	if deferred == nil && err == nil {
+		pruneAppRunHistoryV1(operation, notice)
+	}
+	return result, deferred, err
+}
+
+func pruneAppRunHistoryV1(operation *deploy.OperationLock, notice io.Writer) {
+	if err := operation.PruneRunHistoryV1(); err != nil {
+		writeAppRunWarningV1(notice, "deferred run history cleanup: %v", err)
+	}
+}
+
+func writeAppRunWarningV1(notice io.Writer, format string, arguments ...any) {
+	if notice != nil {
+		fmt.Fprintf(notice, "warning: "+format+"\n", arguments...)
+	}
+}
+
+// completeAppRunV1 reads the engine result without the deployment lock, then
+// records it, removes the container and retires the run in one deadline. When
+// only the deadline prevents that, the app's own outcome stands and the next
+// mutating command finishes the work.
+func completeAppRunV1(
+	host context.Context,
+	deploymentDir string,
+	run commandRunner,
+	owner deploy.AppInvocationV1,
+	runErr error,
+	notice io.Writer,
+	backend appRunBackendV1,
+) (retained bool, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(host), backend.completionTimeout)
+	defer cancel()
+	runID, interrupted := owner.RunID, appRunInterruptedV1(host, runErr)
+	var engine *appEngineV1
+	var obs appContainerObservationV1
+	// An app that has not ended shows that the client's result is not the app's.
+	observe := func() (err error) {
+		if engine, err = openAppEngineV1(ctx, owner.Endpoint, run); err == nil {
+			obs, err = engine.observe(owner)
+		}
+		if err != nil || obs.State != "running" && obs.State != "created" {
+			return err
+		}
+		switch {
+		case interrupted || errors.Is(runErr, errAppDetachedV1):
+		case runErr == nil && host.Err() != nil:
+			interrupted, runErr = true, host.Err()
+		case obs.State == "running":
+			runErr = errors.Join(errAppDetachedV1, runErr)
+		case runErr == nil:
+			runErr = errAppNotStartedV1
+		}
+		return nil
+	}
+	observeErr := observe()
+	if observeErr == nil && obs.State == "running" {
+		_ = engine.run(TemporaryContainerStopCommand(owner.ContainerID), RunOptions{Context: ctx, waitDelay: dockerProbeWaitDelayV1})
+		obs, observeErr = engine.observe(owner)
+	}
+	exitCode := obs.ExitCode
+	stopped := false
+	outcome := func() error {
+		if stopped {
+			return ErrLiveRunStoppedV1
+		}
+		return appRunOutcomeV1(runID, runErr, interrupted, obs, exitCode, notice)
+	}
+	deferCleanup := func(cause error) (bool, error) {
+		writeAppRunWarningV1(notice, "app run %s: container cleanup was deferred to the next command that changes this deployment: %v", runID, cause)
+		return true, outcome()
+	}
+	operation, err := backend.acquire(ctx, deploymentDir)
+	if err != nil {
+		if appCleanupDeferrableV1(ctx, observeErr, err) {
+			return deferCleanup(err)
+		}
+		err = errors.Join(observeErr, err)
+		return true, errors.Join(outcome(), fmt.Errorf("reacquire operation lock after app execution: %w", err))
+	}
+	release := func(cause error) error { return releaseAdmittedTransientOperationV1(operation, cause) }
+	queue, _, err := operation.ReadLiveRunQueueV1()
+	if err != nil {
+		return true, release(errors.Join(outcome(), err))
+	}
+	index := slices.IndexFunc(queue.AppInvocations, func(live deploy.AppInvocationV1) bool { return live.RunID == runID })
+	if index < 0 {
+		return false, release(ErrLiveRunStoppedV1)
+	}
+	owner = queue.AppInvocations[index]
+	firstErr := observeErr
+	if firstErr != nil {
+		observeErr = observe()
+		exitCode = obs.ExitCode
+	}
+	_, scheduled := findLiveRunV1(queue, runID)
+	stopped = !scheduled || owner.ControlIntent != ""
+	code, attached := attachedExitCodeV1(runErr)
+	if attached && !interrupted {
+		owner.ClientExitCode, _ = deploy.FormatAppExitCodeV1(code)
+	}
+	switch {
+	case owner.ControlIntent != "": // a recorded intent fixes the cause
+	case stopped:
+		owner.ControlIntent = deploy.AppRunIntentStopV1
+	case interrupted || obs.State == "created":
+		owner.ControlIntent = deploy.AppRunIntentCancelV1
+	case errors.Is(runErr, errAppDetachedV1):
+		owner.ControlIntent = deploy.AppRunIntentStopV1
+	}
+	if obs.State == "exited" {
+		finishAppRunV1(&owner, obs)
+		if owner.TerminalCause == "" && attached {
+			owner.TerminalCause = deploy.AppRunCauseExitedV1
+		}
+	}
+	if owner, err = operation.RecordAppInvocationV1(owner); err != nil {
+		return true, release(errors.Join(outcome(), fmt.Errorf("record app result: %w", err)))
+	}
+	result, deferred, err := settleOwnedAppRunV1(operation, engine, observeErr, owner, notice)
+	if exitCode == "" {
+		exitCode = result.ExitCode
+	}
+	if err != nil {
+		return true, release(errors.Join(outcome(), fmt.Errorf("settle app run: %w", err)))
+	}
+	if deferred != nil && !appCleanupDeferrableV1(ctx, firstErr, deferred) {
+		return true, release(errors.Join(outcome(), fmt.Errorf("clean app container: %w", errors.Join(firstErr, deferred))))
+	}
+	if deferred != nil {
+		result.ReasonCodes = append(result.ReasonCodes, "completion-deferred")
+		_, recordErr := operation.RecordAppInvocationV1(result)
+		retained, err := deferCleanup(deferred)
+		return retained, release(errors.Join(err, recordErr))
+	}
+	return false, release(outcome())
+}
+
+// appCleanupDeferrableV1 reports whether the deadline alone prevented cleanup.
+// It never excuses a failed identity check or a refused stop or removal.
+func appCleanupDeferrableV1(ctx context.Context, firstCheck, cause error) bool {
+	return ctx.Err() != nil && errors.Is(cause, ctx.Err()) && !errors.Is(cause, errAppControlRefusedV1) &&
+		!errors.Is(errors.Join(firstCheck, cause), errAppOwnershipMismatchV1)
+}
+
+var (
+	errAppControlRefusedV1 = errors.New("Docker refused to stop or remove the app container")
+	errAppNotStartedV1     = errors.New("the attached Docker command ended before the app started")
+)
+
+var errAppDetachedV1 = errors.New("the attached Docker command ended while the app was still running, so Reploy stopped the app")
+
+func attachedExitCodeV1(runErr error) (int, bool) {
+	var exit *exec.ExitError
+	if runErr == nil {
+		return 0, true
+	}
+	if errors.Is(runErr, errAppDetachedV1) || !errors.As(runErr, &exit) || exit.ExitCode() < 0 {
+		return 0, false
+	}
+	return exit.ExitCode(), true
+}
+
+// appRunOutcomeV1 is the command's result. A verified engine exit wins over the
+// attached client's exit. Interruptions and failures that are not process
+// exits, such as attach and output errors, keep their own error.
+func appRunOutcomeV1(runID string, runErr error, interrupted bool, obs appContainerObservationV1, exitCode string, notice io.Writer) error {
+	attached, known := attachedExitCodeV1(runErr)
+	if interrupted || !known || obs.State == "created" {
+		return runErr
+	}
+	verified, err := deploy.ParseAppExitCodeV1(exitCode)
+	if err != nil || verified == nil {
+		writeAppRunWarningV1(notice, "app run %s: Docker did not report a verified exit code; using the attached command's result", runID)
+		return runErr
+	}
+	if attached == *verified {
+		return runErr
+	}
+	writeAppRunWarningV1(notice, "app run %s: the attached command reported exit %d; using the engine's exit %d", runID, attached, *verified)
+	if *verified == 0 {
+		return nil
+	}
+	return AppExitErrorV1{*verified}
+}
+
+// cancelAppRunBeforeCreateV1 retires a run whose create was never dispatched,
+// then releases the lock. The caller proves that nothing reached the engine.
+func cancelAppRunBeforeCreateV1(operation *deploy.OperationLock, runID string, reason string, notice io.Writer, cause error) (retained bool, err error) {
+	err = retireUnstartedAppRunV1(operation, runID, reason, notice)
+	return err != nil, releaseAdmittedTransientOperationV1(operation, errors.Join(cause, err))
+}
+
+func retireUnstartedAppRunV1(operation *deploy.OperationLock, runID string, reason string, notice io.Writer) error {
+	queue, _, err := operation.ReadLiveRunQueueV1()
+	if err != nil {
+		return fmt.Errorf("read unstarted app run: %w", err)
+	}
+	index := slices.IndexFunc(queue.AppInvocations, func(owner deploy.AppInvocationV1) bool { return owner.RunID == runID })
+	if index < 0 {
+		return nil
+	}
+	owner := queue.AppInvocations[index]
+	if owner.Phase != deploy.AppRunPhaseCanceledV1 {
+		owner.Phase, owner.TerminalCause = deploy.AppRunPhaseCanceledV1, deploy.AppRunCauseCanceledV1
+		owner.CleanupState, owner.ReasonCodes = deploy.AppRunCleanupNotNeededV1, []string{reason}
+		if _, err := operation.RecordAppInvocationV1(owner); err != nil {
+			return fmt.Errorf("cancel unstarted app run: %w", err)
+		}
+	}
+	if _, err := operation.SettleAppInvocationV1(runID); err != nil {
+		return fmt.Errorf("retire unstarted app run: %w", err)
+	}
+	pruneAppRunHistoryV1(operation, notice)
+	return nil
 }
 
 type admittedTransientContainerBackendV1 struct {

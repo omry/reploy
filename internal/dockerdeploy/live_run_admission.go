@@ -110,6 +110,9 @@ func awaitLiveRunAdmissionV1(
 		return cancelLiveRunAdmissionV1(ctx, deploymentDir, operation, candidate, backend,
 			fmt.Errorf("live run admission returned unsupported status %q", status))
 	}
+	if err := recordAppRunWaitingV1(operation, candidate); err != nil {
+		return cancelLiveRunAdmissionV1(ctx, deploymentDir, operation, candidate, backend, err)
+	}
 	if err := writeAdmissionWaitNoticeV1(operation, candidate.ID, notice); err != nil {
 		return cancelLiveRunAdmissionV1(ctx, deploymentDir, operation, candidate, backend,
 			fmt.Errorf("describe live run wait: %w", err))
@@ -286,6 +289,22 @@ func cancelLiveRunAdmissionV1(
 		)
 	}
 	return nil, cause
+}
+
+// recordAppRunWaitingV1 does nothing for other kinds of live run.
+func recordAppRunWaitingV1(operation *deploy.OperationLock, candidate deploy.LiveRunV1) error {
+	queue, _, err := operation.ReadLiveRunQueueV1()
+	if err != nil {
+		return err
+	}
+	for _, owner := range queue.AppInvocations {
+		if owner.RunID == candidate.ID {
+			owner.Phase = deploy.AppRunPhaseWaitingV1
+			_, err := operation.RecordAppInvocationV1(owner)
+			return err
+		}
+	}
+	return nil
 }
 
 func releaseLiveRunAdmissionLockV1(operation *deploy.OperationLock, cause error) (*deploy.OperationLock, error) {
