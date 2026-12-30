@@ -245,6 +245,10 @@ func removeStagedDeploymentV1(
 		return result, err
 	}
 	if !terminalAttempt {
+		// This refusal changes nothing, so it also releases the admission.
+		if err := requireNoAppRunsV1(operation); err != nil {
+			return result, err
+		}
 		// An applied-then-error guard write grants no retirement in this attempt.
 		terminalAttempt = true
 		if err := backend.guard(operation, state); err != nil {
@@ -371,7 +375,12 @@ func reserveStagedDeploymentTombstoneV1(deploymentDir string) (string, error) {
 	return reserved, nil
 }
 
+// guardStagedRemovalV1 is the last check before a deployment removal, staged or
+// installed, starts to retire what the deployment owns.
 func guardStagedRemovalV1(operation *deploy.OperationLock, state deploy.StateV1) error {
+	if err := requireNoAppRunsV1(operation); err != nil {
+		return err
+	}
 	if state.TerminalRemoval {
 		return operation.ResumeTerminalRemovalV1(state)
 	}

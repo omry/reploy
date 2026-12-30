@@ -421,8 +421,7 @@ func TestRunCurrentAppCommandV1RetiresUnadmittedRun(t *testing.T) {
 			queued: func(_ *testing.T, _ string, cancel context.CancelFunc) { cancel() }},
 		{name: "stopped in the queue", reason: "canceled-before-create", want: "may have been stopped", wait: true,
 			queued: func(t *testing.T, dir string, _ context.CancelFunc) {
-				backend := liveRunsBackendV1{acquire: deploy.AcquireOperationLock, removeContainer: func(CommandSpec, RunOptions) error { return nil }}
-				if result, err := stopLiveRunV1(t.Context(), dir, id, 0, backend); err != nil || !result.Found {
+				if result, err := stopRunForTestV1(t, dir, id, 0, nil); err != nil || !result.Complete || result.Action != RunActionCanceledV1 {
 					t.Errorf("stop = %+v, %v", result, err)
 				}
 			}},

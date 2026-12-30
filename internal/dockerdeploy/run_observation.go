@@ -163,16 +163,9 @@ func inspectRunV1(ctx context.Context, deploymentDir string, runID string, docke
 	if err != nil {
 		return RunObservationV1{}, fmt.Errorf("inspect run: %w", err)
 	}
-	observation := RunObservationV1{
-		Schema: RunInspectSchemaV1, EngineReachable: "not-probed", SnapshotAt: snapshot.at, RunHistoryCoverageV1: snapshot.coverage,
-	}
-	observation.RunFactsV1, observation.Found = snapshot.facts(runID)
-	index := slices.IndexFunc(snapshot.Queue.AppInvocations, func(owner deploy.AppInvocationV1) bool { return owner.RunID == runID })
-	if index < 0 {
-		return observation, nil
-	}
-	owner := snapshot.Queue.AppInvocations[index]
-	if owner.Endpoint == "" || owner.CleanupState == deploy.AppRunCleanupVerifiedAbsentV1 || owner.CleanupState == deploy.AppRunCleanupNotNeededV1 {
+	observation, _ := snapshot.observation(runID)
+	owner, live := snapshot.owner(runID)
+	if !live || owner.Endpoint == "" || owner.CleanupState == deploy.AppRunCleanupVerifiedAbsentV1 || owner.CleanupState == deploy.AppRunCleanupNotNeededV1 {
 		return observation, nil
 	}
 	limit := effectiveDockerPreflightTimeout(dockerTimeout)
@@ -200,7 +193,7 @@ func inspectRunV1(ctx context.Context, deploymentDir string, runID string, docke
 
 func applyContainerObservationV1(observation *RunObservationV1, container appContainerObservationV1, err error) {
 	facts := &observation.RunFactsV1
-	unreachable := errors.Is(err, errAppEngineUnreachableV1) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+	unreachable := appEngineUnansweredV1(err)
 	if unreachable {
 		observation.EngineReachable = "no"
 	} else if err == nil || errors.Is(err, errAppCreateUncertainV1) {
@@ -242,6 +235,10 @@ func applyContainerObservationV1(observation *RunObservationV1, container appCon
 	}
 }
 
+func appEngineUnansweredV1(err error) bool {
+	return errors.Is(err, errAppEngineUnreachableV1) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
 type runSnapshotV1 struct {
 	deploy.AppRunSnapshotV1
 	at, boot string
@@ -253,21 +250,56 @@ func readRunSnapshotV1(ctx context.Context, deploymentDir string, backend runObs
 	if err != nil {
 		return snapshot, fmt.Errorf("resolve deployment directory: %w", err)
 	}
-	if snapshot.boot, err = deploy.CurrentBootSessionIDV1(); err != nil {
-		return snapshot, err
-	}
 	operation, err := backend.acquire(ctx, dir)
 	if err != nil {
 		return snapshot, err
 	}
-	snapshot.at = formatRunTimeV1(backend.now())
-	snapshot.AppRunSnapshotV1, err = operation.ReadAppRunSnapshotV1()
-	if err := errors.Join(err, operation.Unlock()); err != nil {
+	snapshot, err = captureRunSnapshotV1(operation, backend.now())
+	return snapshot, errors.Join(err, operation.Unlock())
+}
+
+// captureRunSnapshotV1 reads one coherent state under the caller's lock.
+func captureRunSnapshotV1(operation *deploy.OperationLock, now time.Time) (snapshot runSnapshotV1, err error) {
+	if snapshot.boot, err = deploy.CurrentBootSessionIDV1(); err != nil {
+		return snapshot, err
+	}
+	snapshot.at = formatRunTimeV1(now)
+	if snapshot.AppRunSnapshotV1, err = operation.ReadAppRunSnapshotV1(); err != nil {
 		return snapshot, err
 	}
 	snapshot.coverage.OldestRetainedAt = optionalRunTextV1(snapshot.History.OldestRetainedAt())
 	snapshot.coverage.EvictedCount, err = strconv.ParseUint(snapshot.History.EvictedCount, 10, 64)
 	return snapshot, err
+}
+
+func (snapshot runSnapshotV1) owner(runID string) (deploy.AppInvocationV1, bool) {
+	return appOwnerV1(snapshot.Queue, runID)
+}
+
+func appOwnerV1(queue deploy.LiveRunQueueV1, runID string) (deploy.AppInvocationV1, bool) {
+	for _, owner := range queue.AppInvocations {
+		if owner.RunID == runID {
+			return owner, true
+		}
+	}
+	return deploy.AppInvocationV1{}, false
+}
+
+// lostReasons explains an owner whose client is gone, and is empty otherwise.
+func (snapshot runSnapshotV1) lostReasons(owner deploy.AppInvocationV1) []string {
+	if snapshot.Leases[owner.RunID] == deploy.QueueEntryLeaseHeldV1 {
+		return nil
+	}
+	return lostAppRunReasonsV1(owner, snapshot.boot)
+}
+
+// observation returns the recorded facts of a run, before any engine answer.
+func (snapshot runSnapshotV1) observation(runID string) (RunObservationV1, bool) {
+	observation := RunObservationV1{
+		Schema: RunInspectSchemaV1, EngineReachable: "not-probed", SnapshotAt: snapshot.at, RunHistoryCoverageV1: snapshot.coverage,
+	}
+	observation.RunFactsV1, observation.Found = snapshot.facts(runID)
+	return observation, observation.Found
 }
 
 // facts returns what the snapshot alone shows about a run. Live state wins
@@ -277,9 +309,7 @@ func (snapshot runSnapshotV1) facts(runID string) (RunFactsV1, bool) {
 		RunID: runID, Availability: RunAvailabilityUnavailableV1, Phase: runUnknownV1, Started: runUnknownV1, ExitSource: "unobserved",
 		ProcessState: runUnknownV1, ContainerState: runUnknownV1, CleanupState: runUnknownV1, ReasonCodes: []string{},
 	}
-	byID := func(owner deploy.AppInvocationV1) bool { return owner.RunID == runID }
-	if index := slices.IndexFunc(snapshot.Queue.AppInvocations, byID); index >= 0 {
-		owner := snapshot.Queue.AppInvocations[index]
+	if owner, live := snapshot.owner(runID); live {
 		facts.addApp(owner)
 		facts.addLive(snapshot.Leases[runID], owner.BootSession, snapshot.boot)
 		if owner.RetentionAt != "" {
@@ -325,7 +355,7 @@ func (snapshot runSnapshotV1) facts(runID string) (RunFactsV1, bool) {
 		}
 		return facts, true
 	}
-	index := slices.IndexFunc(snapshot.History.Records, func(record deploy.RunHistoryRecordV1) bool { return byID(record.Run) })
+	index := slices.IndexFunc(snapshot.History.Records, func(record deploy.RunHistoryRecordV1) bool { return record.Run.RunID == runID })
 	if index < 0 {
 		return facts, false
 	}

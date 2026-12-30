@@ -3,113 +3,55 @@ package dockerdeploy
 import (
 	"context"
 	"fmt"
-	"path/filepath"
+	"io"
 	"time"
 
 	"github.com/omry/reploy/internal/deploy"
 )
 
-type LiveRunStopResultV1 struct {
-	Found    bool
-	Run      deploy.LiveRunV1
-	Recovery deploy.LiveRunRecoveryV1
-}
-
-type liveRunsBackendV1 struct {
-	acquire         func(context.Context, string) (*deploy.OperationLock, error)
-	removeContainer commandRunner
-}
-
-func StopLiveRunV1(ctx context.Context, deploymentDir string, id string, dockerPreflightTimeout time.Duration) (LiveRunStopResultV1, error) {
-	return stopLiveRunV1(ctx, deploymentDir, id, dockerPreflightTimeout, liveRunsBackendV1{
-		acquire:         deploy.AcquireOperationLock,
-		removeContainer: runCommand,
-	})
-}
-
-func stopLiveRunV1(
+// stopLegacyRunV1 stops a run without recorded app ownership. The caller holds
+// the operation lock. found is false when recovery already removed the run.
+func stopLegacyRunV1(
 	ctx context.Context,
-	deploymentDir string,
+	operation *deploy.OperationLock,
 	id string,
 	dockerPreflightTimeout time.Duration,
-	backend liveRunsBackendV1,
-) (result LiveRunStopResultV1, err error) {
-	if ctx == nil {
-		return result, fmt.Errorf("stop live run requires a context")
-	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	if deploymentDir == "" {
-		return result, fmt.Errorf("stop live run requires a deployment directory")
-	}
-	if err := deploy.ValidateLiveRunIDV1(id); err != nil {
-		return result, err
-	}
-	if backend.acquire == nil || backend.removeContainer == nil {
-		return result, fmt.Errorf("stop live run requires a complete backend")
-	}
-	dir, err := filepath.Abs(deploymentDir)
-	if err != nil {
-		return result, fmt.Errorf("resolve live run deployment directory: %w", err)
-	}
-	operation, err := backend.acquire(ctx, dir)
-	if err != nil {
-		return result, err
-	}
-	defer func() {
-		if unlockErr := operation.Unlock(); err == nil && unlockErr != nil {
-			err = unlockErr
-		}
-	}()
-	result.Recovery, err = recoverLiveRunQueueV1(ctx, operation, nil, backend.removeContainer)
-	if err != nil {
-		return result, err
+	notice io.Writer,
+	removeContainer commandRunner,
+) (found bool, err error) {
+	if _, err := recoverLiveRunQueueV1(ctx, operation, notice, removeContainer); err != nil {
+		return false, err
 	}
 	queue, _, err := operation.ReadLiveRunQueueV1()
 	if err != nil {
-		return result, err
+		return false, err
 	}
 	run, found := findLiveRunV1(queue, id)
 	if !found {
-		return result, nil
+		return false, nil
 	}
-	result.Found = true
-	result.Run = run
 	if run.Status == deploy.LiveRunStatusActiveV1 {
-		removeContainer := backend.removeContainer
 		if ownership, found := controlledSessionOwnershipForLiveRunV1(queue, run.ID); found {
 			removeContainer, err = commandRunnerForPinnedDockerEndpointV1(ownership.DockerEndpoint, removeContainer)
 			if err != nil {
-				return result, fmt.Errorf("bind controlled-session Docker endpoint for live run %q: %w", run.ID, err)
-			}
-		} else if owner, found := createdAppOwnerV1(queue, run.ID); found {
-			removeContainer, err = controlAppContainerV1(operation, owner, removeContainer)
-			if err != nil {
-				return result, err
+				return true, fmt.Errorf("bind controlled-session Docker endpoint for live run %q: %w", run.ID, err)
 			}
 		}
 		for _, container := range liveRunContainerTargetsV1(queue, run) {
 			removeErr := removeContainer(
 				TemporaryContainerCleanupCommand(container),
-				RunOptions{Context: ctx, DockerPreflightTimeout: dockerPreflightTimeout},
+				RunOptions{Context: ctx, DockerPreflightTimeout: dockerPreflightTimeout, waitDelay: dockerProbeWaitDelayV1},
 			)
 			if removeErr != nil && !isMissingContainerCleanupError(removeErr) {
-				return result, fmt.Errorf("stop live run container %q: %w", container, removeErr)
+				return true, fmt.Errorf("stop live run container %q: %w", container, removeErr)
 			}
 		}
 	}
 	_, removed, err := operation.RemoveLiveRunV1(id)
-	if err != nil {
-		return result, err
+	if err == nil && !removed {
+		err = fmt.Errorf("live run %q disappeared while the operation lock was held", id)
 	}
-	if !removed {
-		return result, fmt.Errorf("live run %q disappeared while the operation lock was held", id)
-	}
-	if result.Run.Status == deploy.LiveRunStatusReadyV1 {
-		result.Run.Status = deploy.LiveRunStatusWaitingV1
-	}
-	return result, nil
+	return true, err
 }
 
 func controlledSessionOwnershipForLiveRunV1(
@@ -124,26 +66,6 @@ func controlledSessionOwnershipForLiveRunV1(
 	return deploy.ControlledSessionOwnershipV1{}, false
 }
 
-// controlAppContainerV1 records the stop before the engine acts, so an app that
-// then exits is never taken for a natural exit. It pins the recorded endpoint.
-func controlAppContainerV1(operation *deploy.OperationLock, owner deploy.AppInvocationV1, run commandRunner) (commandRunner, error) {
-	owner.ControlIntent = deploy.AppRunIntentStopV1
-	if _, err := operation.RecordAppInvocationV1(owner); err != nil {
-		return nil, fmt.Errorf("record stop of live run %q: %w", owner.RunID, err)
-	}
-	return commandRunnerForPinnedDockerEndpointV1(owner.Endpoint, run)
-}
-
-// createdAppOwnerV1 returns the owner of an app run whose container is known.
-func createdAppOwnerV1(queue deploy.LiveRunQueueV1, runID string) (deploy.AppInvocationV1, bool) {
-	for _, owner := range queue.AppInvocations {
-		if owner.RunID == runID && owner.ContainerID != "" {
-			return owner, true
-		}
-	}
-	return deploy.AppInvocationV1{}, false
-}
-
 // liveRunContainerTargetsV1 returns every exact container owned by a live run.
 // Workload-first ordering leaves the controller available to observe workload
 // termination for as long as possible. Controlled-session ownership remains
@@ -152,9 +74,6 @@ func liveRunContainerTargetsV1(queue deploy.LiveRunQueueV1, run deploy.LiveRunV1
 	targets := make([]string, 0, 2)
 	if run.Container != "" {
 		targets = append(targets, run.Container)
-	}
-	if owner, found := createdAppOwnerV1(queue, run.ID); found {
-		targets = append(targets, owner.ContainerID)
 	}
 	if ownership, found := controlledSessionOwnershipForLiveRunV1(queue, run.ID); found {
 		if ownership.Workload.ID != "" {

@@ -63,6 +63,7 @@ type appEngineV1 struct {
 	daemonID string
 	storage  bool // daemonID is a Podman storage directory
 	run      commandRunner
+	grace    time.Duration // how long a stopped app may take to end by itself
 }
 
 // Resolve before create. Only the endpoint and ID survive preflight.

@@ -89,6 +89,9 @@ func retryPendingProviderUninstallRemovalWithV1(
 	if err := operation.RequireNoRetainedIdentityV1(); err != nil {
 		return ProviderUninstallResultV1{}, true, err
 	}
+	if err := requireNoAppRunsV1(operation); err != nil {
+		return ProviderUninstallResultV1{}, true, err
+	}
 	state, stateFound, err := operation.ReadStateV1()
 	if err != nil {
 		return ProviderUninstallResultV1{}, true, fmt.Errorf("read pending deployment removal state: %w", err)

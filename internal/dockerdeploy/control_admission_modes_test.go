@@ -120,8 +120,8 @@ func TestAdmitControlOperationV1ForceStopsActiveContainersBeforeMarker(t *testin
 		t.Fatalf("force result = %#v, %v", result, err)
 	}
 	wantCalls := []CommandSpec{
-		TemporaryContainerStopCommand("demo-" + first.ID),
-		TemporaryContainerStopCommand("demo-" + second.ID),
+		containerStopWithinCommandV1("demo-"+first.ID, 7*time.Second),
+		containerStopWithinCommandV1("demo-"+second.ID, runStopGraceV1),
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("force container calls = %#v", calls)
@@ -185,8 +185,8 @@ func TestAdmitControlOperationV1ForceStopsControlledSessionContainersAndRetainsO
 		t.Fatalf("controlled-session force result = %#v, %v", result, err)
 	}
 	wantCalls := []CommandSpec{
-		TemporaryContainerStopCommand(dockerWorkloadTestContainerIDV1),
-		TemporaryContainerStopCommand(dockerControllerTestContainerIDV1),
+		containerStopWithinCommandV1(dockerWorkloadTestContainerIDV1, 7*time.Second),
+		containerStopWithinCommandV1(dockerControllerTestContainerIDV1, 7*time.Second),
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("controlled-session force calls = %#v", calls)
@@ -245,8 +245,8 @@ func TestAdmitControlOperationV1ForcePreservesControlledSessionOnPartialStopFail
 		t.Fatalf("partial controlled-session stop result = %#v, %v", result, err)
 	}
 	wantCalls := []CommandSpec{
-		TemporaryContainerStopCommand(dockerWorkloadTestContainerIDV1),
-		TemporaryContainerStopCommand(dockerControllerTestContainerIDV1),
+		containerStopWithinCommandV1(dockerWorkloadTestContainerIDV1, 7*time.Second),
+		containerStopWithinCommandV1(dockerControllerTestContainerIDV1, 7*time.Second),
 	}
 	if !reflect.DeepEqual(calls, wantCalls) {
 		t.Fatalf("partial controlled-session stop calls = %#v", calls)
