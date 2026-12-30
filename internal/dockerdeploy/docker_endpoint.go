@@ -61,6 +61,7 @@ type appEngineV1 struct {
 	ctx      context.Context
 	endpoint string
 	daemonID string
+	storage  bool // daemonID is a Podman storage directory
 	run      commandRunner
 }
 
@@ -90,10 +91,16 @@ func resolveAppEngineV1(ctx context.Context, spec CommandSpec, timeout time.Dura
 	}
 	engine, err := openAppEngineV1(probe, endpoint, run)
 	if err == nil {
-		// Podman reports a random ID for each request. An app could then start
-		// but never be verified, settled or removed.
+		// Podman has no engine ID and reports a random one for each request. Its
+		// storage directory is the stable value that tells its engines apart.
 		if err = engine.confirm(); errors.Is(err, errAppOwnershipMismatchV1) {
-			return "", "", errors.New("the container engine reports a different ID for each request, as Podman does; app commands need an engine with a stable ID")
+			var client *podmanHealthcheckClient
+			if client, err = identifyPodmanHealthcheckClient(probe, endpoint); client != nil {
+				client.http.CloseIdleConnections()
+				engine, err = openRecordedAppEngineV1(probe, endpoint, appStorageIDPrefixV1, run)
+			} else {
+				err = errors.Join(errors.New("the container engine reports a different ID for each request; app commands need local Podman on Linux or an engine with a stable ID"), err)
+			}
 		}
 	}
 	if err != nil && errors.Is(probe.Err(), context.DeadlineExceeded) {
@@ -105,7 +112,16 @@ func resolveAppEngineV1(ctx context.Context, spec CommandSpec, timeout time.Dura
 	return endpoint, engine.daemonID, nil
 }
 
+// appStorageIDPrefixV1 marks a recorded Podman storage directory. Docker IDs
+// never contain a slash.
+const appStorageIDPrefixV1 = "podman-storage:/"
+
 func openAppEngineV1(ctx context.Context, endpoint string, run commandRunner) (*appEngineV1, error) {
+	return openRecordedAppEngineV1(ctx, endpoint, "", run)
+}
+
+// openRecordedAppEngineV1 asks for the kind of identity that recordedID holds.
+func openRecordedAppEngineV1(ctx context.Context, endpoint, recordedID string, run commandRunner) (*appEngineV1, error) {
 	if _, bounded := ctx.Deadline(); !bounded {
 		return nil, errors.New("app engine observations require a deadline")
 	}
@@ -119,7 +135,7 @@ func openAppEngineV1(ctx context.Context, endpoint string, run commandRunner) (*
 	if err != nil {
 		return nil, err
 	}
-	engine := &appEngineV1{ctx: ctx, endpoint: endpoint, run: pinned}
+	engine := &appEngineV1{ctx: ctx, endpoint: endpoint, run: pinned, storage: strings.HasPrefix(recordedID, appStorageIDPrefixV1)}
 	engine.daemonID, err = engine.identity()
 	if err != nil {
 		return nil, err
@@ -132,7 +148,11 @@ func (engine *appEngineV1) identity() (string, error) {
 		return "", err
 	}
 	output := newBoundedPortableToolProbeOutput(1026, nil)
-	cmd := CommandSpec{Name: "docker", Args: []string{"info", "--format", "{{.ID}}"}}
+	field := "{{.ID}}"
+	if engine.storage {
+		field = "podman-storage:{{.DockerRootDir}}"
+	}
+	cmd := CommandSpec{Name: "docker", Args: []string{"info", "--format", field}}
 	err := engine.run(cmd, RunOptions{Context: engine.ctx, Stdout: output, Stderr: io.Discard, waitDelay: dockerProbeWaitDelayV1})
 	if cause := engine.ctx.Err(); cause != nil {
 		return "", cause
@@ -148,6 +168,9 @@ func (engine *appEngineV1) identity() (string, error) {
 		strings.TrimSpace(id) != id || strings.HasPrefix(id, "-") || id == "<no value>" ||
 		strings.IndexFunc(id, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 		return "", errors.New("Docker did not return a usable daemon ID")
+	}
+	if engine.storage && !strings.HasPrefix(id, appStorageIDPrefixV1) {
+		return "", errors.New("Podman did not return its storage directory")
 	}
 	return id, nil
 }

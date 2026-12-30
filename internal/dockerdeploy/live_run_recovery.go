@@ -196,7 +196,11 @@ func recoverAppInvocationsV1(ctx context.Context, operation *deploy.OperationLoc
 		engine *appEngineV1
 		err    error
 	}
-	engines := map[string]engineResult{}
+	type engineKey struct {
+		endpoint string
+		storage  bool
+	}
+	engines := map[engineKey]engineResult{}
 	// Start at a random run. In a fixed order, one run that uses the whole
 	// budget would hold back the same later runs in every attempt.
 	if len(remaining) > 1 {
@@ -211,10 +215,11 @@ func recoverAppInvocationsV1(ctx context.Context, operation *deploy.OperationLoc
 			}
 			break
 		}
-		opened, found := engines[owner.Endpoint]
+		key := engineKey{owner.Endpoint, strings.HasPrefix(owner.DaemonID, appStorageIDPrefixV1)}
+		opened, found := engines[key]
 		if !found {
-			opened.engine, opened.err = openAppEngineV1(ctx, owner.Endpoint, run)
-			engines[owner.Endpoint] = opened
+			opened.engine, opened.err = openRecordedAppEngineV1(ctx, owner.Endpoint, owner.DaemonID, run)
+			engines[key] = opened
 		}
 		reasons := lostAppRunReasonsV1(owner, boot)
 		result, deferred := owner, opened.err

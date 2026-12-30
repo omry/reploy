@@ -56,12 +56,16 @@ or environment variable is required. Rootful engine behavior and internal
 provider build identities are unchanged. Explicit isolated service mappings
 remain separate multi-identity work.
 
-Same-ID support covers shell runs, controlled sessions without granted
-endpoints, and Compose recreation. App commands (`reploy app`) need an engine
-with a stable ID. Podman's compatible API reports a new ID for each request, so
-Reploy refuses app commands there before it creates a container. Network-enabled
-Podman controlled sessions remain unsupported. Reploy retains its network identity and fixed-address
+Same-ID support covers transient commands, controlled sessions without granted
+endpoints, and Compose recreation. Network-enabled Podman controlled sessions
+remain unsupported. Reploy retains its network identity and fixed-address
 checks before startup; this storage fix does not bypass them.
+
+Reploy records which engine runs each app command (`reploy app`). After a crash,
+automatic recovery checks that it reaches the same engine before it cleans up.
+Podman's compatible API reports a new engine ID for each request. On local Linux
+Podman, Reploy records the engine's storage directory instead. It refuses app
+commands on any other engine without a stable ID.
 
 This path targets the Podman 6.1.4 API and is tested on the development engine
 with the inline seccomp support required above; it does not establish stock
