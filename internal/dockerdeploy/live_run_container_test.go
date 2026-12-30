@@ -533,14 +533,63 @@ func TestAppEngineV1InspectsVerifiedBatch(t *testing.T) {
 	}
 }
 
+func TestAppEngineV1AcceptsMissingContainerTextOfItsEngine(t *testing.T) {
+	const storage = "podman-storage:/var/lib/containers/storage"
+	owner := appInspectionOwnerV1()
+	podman := func(target string) string {
+		return fmt.Sprintf(`{"message":"no container with name or ID \"%s\" found: no such container"}`, target)
+	}
+	for _, test := range []struct {
+		name, id, reply string
+		absent          bool
+	}{
+		{"Podman", storage, podman(owner.ContainerID), true},
+		{"Podman, other target", storage, podman("other"), false},
+		{"Podman, other failure", storage, `{"message":"no such container"}`, false},
+		{"Podman with Docker text", storage, `{"message":"No such container: ` + owner.ContainerID + `"}`, false},
+		{"Docker with Podman text", owner.DaemonID, podman(owner.ContainerID), false},
+	} {
+		owner := owner
+		owner.DaemonID = test.id
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		engine, err := openRecordedAppEngineV1(ctx, owner.Endpoint, test.id, func(_ CommandSpec, options RunOptions) error {
+			_, err := io.WriteString(options.Stdout, test.id)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		discovery := owner
+		discovery.ContainerID, discovery.ContainerName = "", owner.ContainerID
+		got, err := engine.inspectBatch([]deploy.AppInvocationV1{owner, discovery}, appInspectTransportV1(func(*http.Request) (*http.Response, error) {
+			return appInspectReplyV1(404, test.reply), nil
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A planned name can still appear later, so its absence stays unknown.
+		if (got[0].State == "absent") != test.absent || (got[0].Err == nil) != test.absent ||
+			got[1].State != "unknown" || got[1].NameAbsent != test.absent {
+			t.Errorf("%s: got %+v", test.name, got)
+		}
+	}
+}
+
 func TestAppEngineV1InvalidatesUnconfirmedAbsence(t *testing.T) {
 	owner := appInspectionOwnerV1()
-	for _, mode := range []string{"changed", "unavailable", "empty", "deadline", "canceled"} {
+	for _, mode := range []string{"changed", "unavailable", "empty", "deadline", "canceled", "podman changed", "podman unavailable"} {
 		t.Run(mode, func(t *testing.T) {
+			owner, reply := owner, `{"message":"No such container: `+owner.ContainerID+`"}`
+			mode, podman := strings.CutPrefix(mode, "podman ")
+			if podman {
+				owner.DaemonID = "podman-storage:/srv"
+				reply = `{"message":"no container with name or ID \"` + owner.ContainerID + `\" found: no such container"}`
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			probes := 0
-			engine, err := openAppEngineV1(ctx, owner.Endpoint, func(_ CommandSpec, o RunOptions) error {
+			engine, err := openRecordedAppEngineV1(ctx, owner.Endpoint, owner.DaemonID, func(_ CommandSpec, o RunOptions) error {
 				probes++
 				if probes == 1 {
 					_, err := io.WriteString(o.Stdout, owner.DaemonID)
@@ -548,7 +597,7 @@ func TestAppEngineV1InvalidatesUnconfirmedAbsence(t *testing.T) {
 				}
 				switch mode {
 				case "changed":
-					_, _ = io.WriteString(o.Stdout, "other")
+					_, _ = io.WriteString(o.Stdout, owner.DaemonID+"-other")
 				case "unavailable":
 					return errors.New("engine unavailable")
 				case "deadline":
@@ -563,7 +612,7 @@ func TestAppEngineV1InvalidatesUnconfirmedAbsence(t *testing.T) {
 				if mode == "canceled" {
 					cancel()
 				}
-				return appInspectReplyV1(404, `{"message":"No such container: `+owner.ContainerID+`"}`), nil
+				return appInspectReplyV1(404, reply), nil
 			}))
 			if batch != nil || err == nil {
 				t.Fatalf("unverified result %+v, %v", batch, err)
@@ -635,9 +684,13 @@ func TestAppEngineV1DeadlineCoversInspection(t *testing.T) {
 }
 
 // appDaemonV1 is a small Docker stand-in with a real local socket. before runs
-// ahead of each command and can fail it or change the containers.
+// ahead of each command and can fail it or change the containers. A podman
+// daemon has a storage directory as its id and a new engine ID per request.
 type appDaemonV1 struct {
 	endpoint, id string
+	podman       bool
+	requests     int
+	version      http.HandlerFunc
 	mutex        sync.Mutex
 	containers   map[string]*appDaemonContainerV1
 	commands     []string
@@ -673,6 +726,10 @@ func newAppDaemonV1(t *testing.T) *appDaemonV1 {
 }
 
 func (daemon *appDaemonV1) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/version" && daemon.version != nil {
+		daemon.version(w, r)
+		return
+	}
 	daemon.mutex.Lock()
 	defer daemon.mutex.Unlock()
 	target := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/json")
@@ -686,8 +743,12 @@ func (daemon *appDaemonV1) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	message := "No such container: " + target
+	if daemon.podman {
+		message = fmt.Sprintf("no container with name or ID %q found: no such container", target)
+	}
 	w.WriteHeader(http.StatusNotFound)
-	_ = json.NewEncoder(w).Encode(map[string]string{"message": "No such container: " + target})
+	_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
 }
 
 func (daemon *appDaemonV1) run(spec CommandSpec, options RunOptions) error {
@@ -701,7 +762,12 @@ func (daemon *appDaemonV1) run(spec CommandSpec, options RunOptions) error {
 	daemon.mutex.Lock()
 	defer daemon.mutex.Unlock()
 	if spec.Args[0] == "info" {
-		_, err := io.WriteString(options.Stdout, daemon.id+"\n")
+		id := daemon.id
+		if daemon.podman && target == "{{.ID}}" {
+			daemon.requests++
+			id = fmt.Sprintf("request-%d", daemon.requests)
+		}
+		_, err := io.WriteString(options.Stdout, id+"\n")
 		return err
 	}
 	if spec.Args[0] == "create" {
@@ -1072,6 +1138,36 @@ func TestRunAdmittedAppContainerV1RecordsEachStepBeforeItsEffect(t *testing.T) {
 	}
 	if !slices.Equal(fixture.daemon.commands, []string{"create", "start --attach", "container rm"}) || fixture.stderr.Len() != 0 {
 		t.Fatalf("commands %v, stderr %q", fixture.daemon.commands, fixture.stderr.String())
+	}
+}
+
+func TestRunAdmittedAppContainerV1SettlesOnPodman(t *testing.T) {
+	createErr := errors.New("docker failed: exit status 125")
+	for name, failCreate := range map[string]bool{"app result": false, "failed create": true} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newAdmittedAppFixtureV1(t)
+			fixture.daemon.podman, fixture.daemon.id = true, "podman-storage:/var/lib/containers/storage"
+			fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+				if failCreate && spec.Args[0] == "create" {
+					options.Stdout = io.Discard
+					return errors.Join(fixture.daemon.run(spec, options), createErr)
+				}
+				return fixture.daemon.run(spec, options)
+			}
+			retained, err := fixture.run(t.Context())
+			if retained || err == nil || errors.Is(err, createErr) != failCreate {
+				t.Fatalf("run = %t, %v", retained, err)
+			}
+			wantExit, wantCause := "7", deploy.AppRunCauseExitedV1
+			if failCreate {
+				wantExit, wantCause = "", deploy.AppRunCauseCanceledV1
+			}
+			live, record := fixture.facts(t)
+			if live != nil || record.Run.DaemonID != fixture.daemon.id || record.Run.ExitCode != wantExit || record.Run.TerminalCause != wantCause ||
+				len(fixture.daemon.containers) != 0 || fixture.stderr.Len() != 0 {
+				t.Fatalf("live %+v, recorded %+v, containers %v, stderr %q", live, record, fixture.daemon.containers, fixture.stderr.String())
+			}
+		})
 	}
 }
 

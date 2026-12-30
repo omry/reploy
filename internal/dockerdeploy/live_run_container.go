@@ -108,7 +108,11 @@ func (engine *appEngineV1) inspectOne(owner deploy.AppInvocationV1, client http.
 	}
 	if res.StatusCode == http.StatusNotFound {
 		var missing struct{ Message string }
-		if json.Unmarshal(body, &missing) == nil && missing.Message == "No such container: "+target {
+		want := "No such container: " + target
+		if engine.storage {
+			want = fmt.Sprintf("no container with name or ID %q found: no such container", target)
+		}
+		if json.Unmarshal(body, &missing) == nil && missing.Message == want {
 			// A planned name can still appear later after a delayed create.
 			if owner.ContainerID == "" {
 				return appContainerObservationV1{State: "unknown", NameAbsent: true}, nil
@@ -396,7 +400,7 @@ func runAdmittedAppContainerV1(
 		discovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), backend.discoveryTimeout)
 		defer cancel()
 		owner.ControlIntent = deploy.AppRunIntentCancelV1
-		engine, openErr := openAppEngineV1(discovery, endpoint, run)
+		engine, openErr := openRecordedAppEngineV1(discovery, endpoint, daemonID, run)
 		_, deferred, err := settleOwnedAppRunV1(operation, engine, openErr, owner, options.Stderr)
 		if deferred != nil {
 			writeAppRunWarningV1(options.Stderr, "app run %s: container cleanup is unresolved: %v", runID, deferred)
@@ -534,7 +538,7 @@ func completeAppRunV1(
 	var obs appContainerObservationV1
 	// An app that has not ended shows that the client's result is not the app's.
 	observe := func() (err error) {
-		if engine, err = openAppEngineV1(ctx, owner.Endpoint, run); err == nil {
+		if engine, err = openRecordedAppEngineV1(ctx, owner.Endpoint, owner.DaemonID, run); err == nil {
 			obs, err = engine.observe(owner)
 		}
 		if err != nil || obs.State != "running" && obs.State != "created" {
