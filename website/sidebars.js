@@ -34,7 +34,7 @@ const sidebars = {
     {
       type: 'category',
       label: 'Capabilities',
-      items: ['controlled-sessions'],
+      items: ['controlled-sessions', 'app-runs'],
     },
     {
       type: 'category',

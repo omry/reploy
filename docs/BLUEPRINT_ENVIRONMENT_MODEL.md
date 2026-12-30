@@ -422,11 +422,13 @@ caller's unstarted entry. Cancellation after the claim follows normal
 active-run termination and cleanup. A shell session is a long-running run under
 the same rules.
 
-`reploy runs list` lists active and waiting runs and sessions. `reploy runs stop
-RUN_ID` terminates an active run or cancels a waiting one. Run IDs are validated
-syntactically, but v1 keeps no completed-run history: a well-formed ID that is
-not outstanding succeeds with `No active run found for RUN_ID; it may have
-already finished.`
+`reploy runs list` lists active and waiting runs and sessions, and with `--all`
+also unresolved and finished app runs from the deployment's bounded history.
+`reploy runs inspect RUN_ID` shows one run. Both only read. `reploy runs stop
+RUN_ID` terminates an active run, cancels a waiting one, or settles one whose
+client is gone. For these commands a well-formed ID without a record succeeds and
+is reported as unavailable, which never shows that the run did not happen. The [App runs
+guide](../website/docs/app-runs.md) describes results, limits and `runs abandon`.
 
 Runtime-changing control operations—`up`, `down`, `restart`, `install`, and
 `uninstall`—are serialized with each other. `start` aliases `up`, and `stop`

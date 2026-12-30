@@ -2288,11 +2288,11 @@ internally, newly available capacity reserves one waiting entry as `ready` until
 its owner either cancels it or atomically claims it as active. A `ready` entry is
 still reported as waiting. Entries have opaque validated run IDs and retain
 enough data for fair arrival ordering, status display, cancellation, owning
-operation, selected generation, and active Docker container identity. There is
-no completed-run history or durable counter.
+operation, selected generation, and active Docker container identity.
+Finished app runs move to a separate bounded history in the same deployment.
 `reploy runs list` shows the outstanding entries, and `reploy runs stop RUN_ID`
-cancels a waiter or stops an active container. A syntactically valid absent ID
-is a successful no-op reported as possibly already finished.
+cancels a waiter or stops an active container. A syntactically valid ID without
+a record is a successful no-op reported as unavailable.
 
 Without `--wait`, a conflicting run fails immediately and names the controlling
 policy and writable mount when applicable. `--wait` joins a cancellation-aware
