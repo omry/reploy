@@ -557,6 +557,12 @@ func (lock *OperationLock) ReadAppRunSnapshotV1() (AppRunSnapshotV1, error) {
 	for _, run := range snapshot.Queue.Runs {
 		live[run.ID] = nil
 	}
+	for _, cleanup := range snapshot.Queue.Cleanup {
+		live[cleanup.RunID] = nil
+	}
+	for _, session := range snapshot.Queue.ControlledSessions {
+		live[session.LiveRunID] = nil
+	}
 	for i := range snapshot.Queue.AppInvocations {
 		owner := &snapshot.Queue.AppInvocations[i]
 		live[owner.RunID] = owner

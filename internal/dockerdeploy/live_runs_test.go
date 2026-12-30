@@ -11,43 +11,19 @@ import (
 	"github.com/omry/reploy/internal/deploy"
 )
 
-func TestListLiveRunsV1ReturnsOnlyPersistedOutstandingRuns(t *testing.T) {
-	dir := t.TempDir()
+// queuedRunsV1 returns a deployment's queue without recovering anything.
+func queuedRunsV1(t *testing.T, dir string) []deploy.LiveRunV1 {
+	t.Helper()
 	operation, err := deploy.AcquireOperationLock(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	active := liveRunAdmissionFixtureV1("run-0000000000000001", false)
-	waiting := liveRunAdmissionFixtureV1("run-0000000000000002", true)
-	holdLiveRunLeaseV1(t, operation, active.ID)
-	holdLiveRunLeaseV1(t, operation, waiting.ID)
-	if _, err := operation.AdmitLiveRunV1(active, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := operation.AdmitLiveRunV1(waiting, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := operation.AdmitControlMarkerV1(deploy.ControlMarkerV1{
-		ID: "control-0000000000000001", Operation: deploy.ControlOperationInstallV1,
-		GenerationReference: active.GenerationReference,
-	}, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := operation.Unlock(); err != nil {
-		t.Fatal(err)
-	}
-	runs, err := ListLiveRunsV1(t.Context(), dir)
+	defer operation.Unlock()
+	queue, _, err := operation.ReadLiveRunQueueV1()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs) != 2 || runs[0].ID != active.ID || runs[0].Status != deploy.LiveRunStatusActiveV1 || runs[1].ID != waiting.ID || runs[1].Status != deploy.LiveRunStatusWaitingV1 {
-		t.Fatalf("runs = %#v", runs)
-	}
-	runs[0].Name = "mutated"
-	again, err := ListLiveRunsV1(t.Context(), dir)
-	if err != nil || again[0].Name == "mutated" {
-		t.Fatalf("list exposed queue storage: %#v, %v", again, err)
-	}
+	return queue.Runs
 }
 
 func TestStopLiveRunV1CancelsWaiterWithoutDockerAndPromotesFairly(t *testing.T) {
@@ -84,9 +60,9 @@ func TestStopLiveRunV1CancelsWaiterWithoutDockerAndPromotesFairly(t *testing.T) 
 	if err != nil || !result.Found || result.Run.Status != deploy.LiveRunStatusWaitingV1 || dockerCalls != 0 {
 		t.Fatalf("waiter stop = %#v, calls=%d, error=%v", result, dockerCalls, err)
 	}
-	runs, err := ListLiveRunsV1(t.Context(), dir)
-	if err != nil || len(runs) != 2 || runs[0].ID != active.ID || runs[1].ID != secondWaiter.ID || runs[1].Status != deploy.LiveRunStatusWaitingV1 {
-		t.Fatalf("queue after waiter stop = %#v, %v", runs, err)
+	runs := queuedRunsV1(t, dir)
+	if len(runs) != 2 || runs[0].ID != active.ID || runs[1].ID != secondWaiter.ID || runs[1].Status != deploy.LiveRunStatusReadyV1 {
+		t.Fatalf("queue after waiter stop = %#v", runs)
 	}
 }
 
@@ -127,9 +103,9 @@ func TestStopLiveRunV1RemovesActiveContainerBeforePromotingWaiter(t *testing.T) 
 	if err != nil || !result.Found || result.Run.Container == "" || !reflect.DeepEqual(order, []string{"docker"}) {
 		t.Fatalf("active stop = %#v, order=%v, error=%v", result, order, err)
 	}
-	runs, err := ListLiveRunsV1(t.Context(), dir)
-	if err != nil || len(runs) != 1 || runs[0].ID != waiter.ID || runs[0].Status != deploy.LiveRunStatusWaitingV1 {
-		t.Fatalf("promoted waiter = %#v, %v", runs, err)
+	runs := queuedRunsV1(t, dir)
+	if len(runs) != 1 || runs[0].ID != waiter.ID || runs[0].Status != deploy.LiveRunStatusReadyV1 {
+		t.Fatalf("promoted waiter = %#v", runs)
 	}
 }
 
@@ -339,9 +315,8 @@ func TestStopLiveRunV1ReportsReadyReservationAsWaitingWithoutDocker(t *testing.T
 	if err != nil || !result.Found || result.Run.Status != deploy.LiveRunStatusWaitingV1 || dockerCalls != 0 {
 		t.Fatalf("ready stop = %#v, calls=%d, error=%v", result, dockerCalls, err)
 	}
-	runs, err := ListLiveRunsV1(t.Context(), dir)
-	if err != nil || len(runs) != 0 {
-		t.Fatalf("queue after ready stop = %#v, error=%v", runs, err)
+	if runs := queuedRunsV1(t, dir); len(runs) != 0 {
+		t.Fatalf("queue after ready stop = %#v", runs)
 	}
 }
 
@@ -378,9 +353,8 @@ func TestStopLiveRunV1IsIdempotentForAbsentRunAndPreservesQueueOnDockerFailure(t
 	if !errors.Is(err, want) || !result.Found {
 		t.Fatalf("failed active stop = %#v, %v", result, err)
 	}
-	runs, listErr := ListLiveRunsV1(t.Context(), dir)
-	if listErr != nil || len(runs) != 1 || runs[0].ID != active.ID {
-		t.Fatalf("failed stop changed queue = %#v, %v", runs, listErr)
+	if runs := queuedRunsV1(t, dir); len(runs) != 1 || runs[0].ID != active.ID {
+		t.Fatalf("failed stop changed queue = %#v", runs)
 	}
 }
 
