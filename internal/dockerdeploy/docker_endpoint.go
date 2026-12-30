@@ -148,9 +148,9 @@ func (engine *appEngineV1) identity() (string, error) {
 		return "", err
 	}
 	output := newBoundedPortableToolProbeOutput(1026, nil)
-	field := "{{.ID}}"
+	field, name := "{{.ID}}", "ID"
 	if engine.storage {
-		field = "podman-storage:{{.DockerRootDir}}"
+		field, name = "podman-storage:{{.DockerRootDir}}", "storage directory"
 	}
 	cmd := CommandSpec{Name: "docker", Args: []string{"info", "--format", field}}
 	err := engine.run(cmd, RunOptions{Context: engine.ctx, Stdout: output, Stderr: io.Discard, waitDelay: dockerProbeWaitDelayV1})
@@ -164,7 +164,11 @@ func (engine *appEngineV1) identity() (string, error) {
 	if newline {
 		id = strings.TrimSuffix(id, "\r")
 	}
-	if output.Truncated() || len(id) == 0 || len(id) > 1024 || !utf8.ValidString(id) ||
+	// With its daemon down, an older Docker CLI prints an empty field and succeeds.
+	if id == "" || id == "podman-storage:" {
+		return "", fmt.Errorf("%w: it did not return its %s", errAppEngineUnreachableV1, name)
+	}
+	if output.Truncated() || len(id) > 1024 || !utf8.ValidString(id) ||
 		strings.TrimSpace(id) != id || strings.HasPrefix(id, "-") || id == "<no value>" ||
 		strings.IndexFunc(id, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 		return "", errors.New("Docker did not return a usable daemon ID")

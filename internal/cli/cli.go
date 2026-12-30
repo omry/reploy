@@ -3213,7 +3213,7 @@ Commands:
   info         Show staging state and bundle contents
   app          Run a staged app command from the current build
   shell        Open /bin/sh in a transient staging container
-  runs         List or stop outstanding app commands and shell sessions
+  runs         List, inspect or stop app commands and shell sessions
   bundle       Manage staging bundle contents
   up           Build if needed, then start the staging Compose service
   down         Stop and remove the staging Compose service
@@ -3429,7 +3429,7 @@ Commands:
   info         Show staging state and bundle contents
   app          Run a staged app command from the current build
   shell        Open /bin/sh in a transient staging container
-  runs         List or stop outstanding app commands and shell sessions
+  runs         List, inspect or stop app commands and shell sessions
   bundle       Manage staging bundle contents
   services     List Reploy-managed services
   up           Build if needed, then start the staging Compose service
