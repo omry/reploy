@@ -2,9 +2,11 @@ package dockerdeploy
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -237,7 +239,7 @@ func TestResolveAppEngineV1ProbesThroughCallerExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(string(content)), "\r", ""), "\n")
-	if len(lines) != 6 {
+	if len(lines) != 9 {
 		t.Fatalf("selected executable calls = %q", content)
 	}
 	wantDir, err := filepath.EvalSymlinks(workDir)
@@ -246,6 +248,7 @@ func TestResolveAppEngineV1ProbesThroughCallerExecutable(t *testing.T) {
 	}
 	for index, wantCall := range []struct{ argv, env string }{
 		{"argv=context inspect", "env=tcp://caller.example:2376|caller-context|reached"},
+		{"argv=info --format {{.ID}}", "env=" + endpoint + "||reached"},
 		{"argv=info --format {{.ID}}", "env=" + endpoint + "||reached"},
 	} {
 		call := lines[index*3:][:3]
@@ -303,6 +306,62 @@ func TestDockerProbesAcceptAnswerFromExitedWrapper(t *testing.T) {
 	}
 	if _, err := checkDockerResponsive(t.Context(), pinned, 10*time.Second); err != nil {
 		t.Errorf("preflight probe: %v", err)
+	}
+}
+
+func TestResolveAppEngineV1ExplainsRefusal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses shell process IDs")
+	}
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "unix:///run/docker.sock")
+	for _, test := range []struct{ name, script, want string }{
+		{"unstable ID", "echo id-$$", "a different ID for each request, as Podman does"},
+		{"engine error", "echo 'permission denied: docker.sock' >&2; exit 1", "permission denied: docker.sock"},
+		{"no answer", "exec sleep 8", "did not respond within 300ms"},
+	} {
+		spec := CommandSpec{Name: writeFakeCommand(t, t.TempDir(), "docker", "#!/bin/sh\n"+test.script+"\n", "")}
+		if _, _, err := resolveAppEngineV1(t.Context(), spec, 300*time.Millisecond); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s: %v", test.name, err)
+		}
+	}
+}
+
+func TestDockerProbesRejectAnswerCutInsideLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture leaves a background shell child")
+	}
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "")
+	const local = "unix:///run/docker.sock"
+	// The wrapper exits after a partial write while its child holds the output.
+	wrapper := func(answer string) CommandSpec {
+		return CommandSpec{Name: writeFakeCommand(t, t.TempDir(), "docker", "#!/bin/sh\nsleep 3 &\nprintf '"+answer+"'\n", "")}
+	}
+	pinned := wrapper("daemon-o")
+	pinned.Env = []string{"DOCKER_HOST=" + local}
+	for name, probe := range map[string]func() error{
+		"endpoint": func() error {
+			_, err := verifiedLocalDockerEndpointV1(t.Context(), wrapper("unix:///run/dock"), 10*time.Second)
+			return err
+		},
+		"target": func() error {
+			_, err := verifiedLocalDockerTargetV1(t.Context(), wrapper(`default\tunix:///run/dock`), 10*time.Second)
+			return err
+		},
+		"identity": func() error { _, _, err := resolveAppEngineV1(t.Context(), pinned, 10*time.Second); return err },
+		"create": func() error {
+			run := func(spec CommandSpec, options RunOptions) error {
+				spec.Name = pinned.Name
+				return runCommandRaw(spec, options)
+			}
+			_, err := createAppContainerV1(t.Context(), run, CommandSpec{Name: "docker", Args: []string{"create"}}, RunOptions{})
+			return err
+		},
+	} {
+		if err := probe(); !errors.Is(err, exec.ErrWaitDelay) {
+			t.Errorf("%s accepted a partial answer: %v", name, err)
+		}
 	}
 }
 

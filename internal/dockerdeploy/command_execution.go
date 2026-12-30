@@ -2,6 +2,7 @@ package dockerdeploy
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
 	"slices"
@@ -199,6 +200,37 @@ func PlanTransientContainerExecutionV1(
 		Start:     CommandSpec{Name: "docker", Args: startArgs},
 		Cleanup:   TemporaryContainerCleanupCommand(container),
 	}, nil
+}
+
+// PlanAppContainerExecutionV1 plans an ordinary app run. Its container keeps
+// the result until Reploy records it, so ownership labels replace --rm.
+func PlanAppContainerExecutionV1(
+	plan DockerExecutionPlan,
+	command ResolvedEnvironmentCommand,
+	output *transientOutputMount,
+	owner deploy.AppInvocationV1,
+	interactive bool,
+	tty bool,
+) (TransientContainerExecutionV1, error) {
+	execution, err := PlanTransientContainerExecutionV1(plan, command, output, owner.RunID, interactive, tty)
+	if err != nil {
+		return TransientContainerExecutionV1{}, err
+	}
+	labels := appContainerLabelsV1(owner)
+	options := make([]string, 0, 2*len(labels))
+	for _, name := range slices.Sorted(maps.Keys(labels)) {
+		options = append(options, "--label", name+"="+labels[name])
+	}
+	create := &execution.Create
+	index := slices.Index(create.Args, "--rm")
+	if index < 0 {
+		return TransientContainerExecutionV1{}, fmt.Errorf("app container create command has no automatic removal option")
+	}
+	create.Args = slices.Replace(create.Args, index, index+1, options...)
+	if create.builtinSeccompIndex > index {
+		create.builtinSeccompIndex += len(options) - 1
+	}
+	return execution, nil
 }
 
 func transientContainerCommandSpecV1(operation string, container string, plan DockerExecutionPlan, command ResolvedEnvironmentCommand, output *transientOutputMount, interactive bool, tty bool) (CommandSpec, error) {

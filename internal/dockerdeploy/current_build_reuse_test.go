@@ -268,7 +268,7 @@ func TestSettingsOnlyUpdateFlowsThroughStageBuildReuseAndInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	waiter := currentAppCommandRunTestBackend(t, dir, current, CurrentRuntimePlanV1{Document: plannedDocument, Docker: input.DockerPlan}, &waiterOrder)
-	waiter.newRunID = func() (string, error) { return "run-0000000000000002", nil }
+	waiter.newRunID = func(*deploy.OperationLock) (string, error) { return "run-0000000000000002", nil }
 	waitStarted := make(chan struct{}, 1)
 	continueWait := make(chan struct{})
 	waiter.await = func(ctx context.Context, gotDir string, operation *deploy.OperationLock, candidate deploy.LiveRunV1, wait bool, notice io.Writer) (*deploy.OperationLock, error) {
@@ -315,13 +315,13 @@ func TestSettingsOnlyUpdateFlowsThroughStageBuildReuseAndInstall(t *testing.T) {
 	// Execution must never start. The stubs record the call and fail instead of
 	// calling t.Fatalf from the waiter goroutine.
 	var unexpectedExecution atomic.Int32
-	waiter.execution = func(DockerExecutionPlan, ResolvedEnvironmentCommand, *transientOutputMount, string, bool, bool) (TransientContainerExecutionV1, error) {
+	waiter.execution = func(DockerExecutionPlan, ResolvedEnvironmentCommand, *transientOutputMount, deploy.AppInvocationV1, bool, bool) (TransientContainerExecutionV1, error) {
 		unexpectedExecution.Add(1)
 		return TransientContainerExecutionV1{}, errors.New("unexpected execution of an old-generation waiter")
 	}
-	waiter.runAdmitted = func(context.Context, string, *deploy.OperationLock, string, TransientContainerExecutionV1, RunOptions) error {
+	waiter.runAdmitted = func(context.Context, string, *deploy.OperationLock, deploy.AppInvocationV1, TransientContainerExecutionV1, RunOptions) (bool, error) {
 		unexpectedExecution.Add(1)
-		return errors.New("unexpected admitted run of an old-generation waiter")
+		return false, errors.New("unexpected admitted run of an old-generation waiter")
 	}
 	waiterDone := make(chan error, 1)
 	go func() {

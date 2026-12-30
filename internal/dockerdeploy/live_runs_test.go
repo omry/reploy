@@ -133,6 +133,21 @@ func TestStopLiveRunV1RemovesActiveContainerBeforePromotingWaiter(t *testing.T) 
 	}
 }
 
+func TestLiveRunContainerTargetsV1NamesOnlyTheCreatedAppContainer(t *testing.T) {
+	run := deploy.LiveRunV1{ID: "run-0000000000000001", Kind: deploy.LiveRunKindAppV1}
+	queue := deploy.LiveRunQueueV1{AppInvocations: []deploy.AppInvocationV1{
+		{RunID: run.ID, ContainerName: "demo-" + run.ID},
+		{RunID: "run-0000000000000002", ContainerID: strings.Repeat("b", 64)},
+	}}
+	if targets := liveRunContainerTargetsV1(queue, run); len(targets) != 0 {
+		t.Fatalf("targets before the container ID is known = %v", targets)
+	}
+	queue.AppInvocations[0].ContainerID = strings.Repeat("a", 64)
+	if targets := liveRunContainerTargetsV1(queue, run); !reflect.DeepEqual(targets, []string{strings.Repeat("a", 64)}) {
+		t.Fatalf("targets = %v", targets)
+	}
+}
+
 func TestStopLiveRunV1PinsControlledSessionContainersToRecordedEndpointAndRetainsOwnership(t *testing.T) {
 	plan := controlledSessionControllerIntegrationPlanV1(t, "test-image", []string{"/controller"})
 	dir := plan.Workload.DeploymentDirectory

@@ -29,13 +29,25 @@ const dockerProbeWaitDelayV1 = 250 * time.Millisecond
 
 // runWithOutputWaitV1 runs command and stops waiting for its output after
 // waitDelay. A wrapper can exit successfully while a child still holds the
-// output. Its answer is then complete, so that case is a success.
+// output. That is a success unless the answer stops inside a line, because the
+// child may then still be writing it.
 func runWithOutputWaitV1(command *exec.Cmd, waitDelay time.Duration) error {
 	command.WaitDelay = waitDelay
-	if err := command.Run(); !errors.Is(err, exec.ErrWaitDelay) {
+	if err := command.Run(); !errors.Is(err, exec.ErrWaitDelay) || outputEndsInsideLineV1(command.Stdout) {
 		return err
 	}
 	return nil
+}
+
+func outputEndsInsideLineV1(output io.Writer) bool {
+	var content []byte
+	switch output := output.(type) {
+	case *bytes.Buffer:
+		content = output.Bytes()
+	case *boundedPortableToolProbeOutput:
+		content = output.content.Bytes()
+	}
+	return len(content) != 0 && content[len(content)-1] != '\n'
 }
 
 var (
@@ -68,9 +80,25 @@ func resolveAppEngineV1(ctx context.Context, spec CommandSpec, timeout time.Dura
 			command.Name = "docker"
 		}
 		command.Env = append(slices.Clone(spec.Env), command.Env...)
-		return runCommandWithoutDockerPreflight(command, options)
+		detail := newBoundedPortableToolProbeOutput(commandOutputErrorLimit, nil)
+		options.Stderr = detail
+		err := runCommandWithoutDockerPreflight(command, options)
+		if text := trimmedCommandOutput(detail.content.String()); err != nil && text != "" {
+			err = fmt.Errorf("%w\ncommand output:\n%s", err, text)
+		}
+		return err
 	}
 	engine, err := openAppEngineV1(probe, endpoint, run)
+	if err == nil {
+		// Podman reports a random ID for each request. An app could then start
+		// but never be verified, settled or removed.
+		if err = engine.confirm(); errors.Is(err, errAppOwnershipMismatchV1) {
+			return "", "", errors.New("the container engine reports a different ID for each request, as Podman does; app commands need an engine with a stable ID")
+		}
+	}
+	if err != nil && errors.Is(probe.Err(), context.DeadlineExceeded) {
+		err = fmt.Errorf("docker daemon did not respond within %s: %w", effectiveDockerPreflightTimeout(timeout), err)
+	}
 	if err != nil {
 		return "", "", err
 	}
