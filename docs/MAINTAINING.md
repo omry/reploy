@@ -66,6 +66,17 @@ macOS Go tests in a separate parallel job. On Windows, when run
 through `tools/e2e/smoke_windows.ps1`, it covers the Docker-managed persistent
 install path with generated control scripts.
 
+The session also runs the recovery test on Windows, but no workflow has Docker
+there. After a change to app runs, run the test by hand with Docker Desktop
+started:
+
+```powershell
+python tools\e2e\app_run_recovery.py --reploy dist\windows-amd64\reploy.exe
+```
+
+Use a desktop session. In an SSH session, Docker Desktop cannot read its
+credential store, so image pulls fail.
+
 For Windows release follow-up coverage, use the focused PowerShell wrapper:
 
 ```powershell

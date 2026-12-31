@@ -3,12 +3,13 @@ package dockerdeploy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -74,22 +75,7 @@ func resolveAppEngineV1(ctx context.Context, spec CommandSpec, timeout time.Dura
 	if err != nil {
 		return "", "", err
 	}
-	// The identity probe uses the executable, directory and environment that
-	// selected the endpoint. The pin from openAppEngineV1 comes last and wins.
-	run := func(command CommandSpec, options RunOptions) error {
-		command.Name, command.Dir = spec.Name, spec.Dir
-		if command.Name == "" {
-			command.Name = "docker"
-		}
-		command.Env = append(slices.Clone(spec.Env), command.Env...)
-		detail := newBoundedPortableToolProbeOutput(commandOutputErrorLimit, nil)
-		options.Stderr = detail
-		err := runCommandWithoutDockerPreflight(command, options)
-		if text := trimmedCommandOutput(detail.content.String()); err != nil && text != "" {
-			err = fmt.Errorf("%w\ncommand output:\n%s", err, text)
-		}
-		return err
-	}
+	run := runCommandWithoutDockerPreflight
 	engine, err := openAppEngineV1(probe, endpoint, run)
 	if err == nil {
 		// Podman has no engine ID and reports a random one for each request. Its
@@ -144,38 +130,43 @@ func openRecordedAppEngineV1(ctx context.Context, endpoint, recordedID string, r
 	return engine, nil
 }
 
+// identity asks the engine itself. `docker info` gives the same ID, but it first
+// starts every CLI plugin. With Docker Desktop on Windows that takes about a
+// second, and recovery has two seconds for several checks.
 func (engine *appEngineV1) identity() (string, error) {
 	if err := engine.ctx.Err(); err != nil {
 		return "", err
 	}
-	output := newBoundedPortableToolProbeOutput(1026, nil)
-	field, name := "{{.ID}}", "ID"
-	if engine.storage {
-		field, name = "podman-storage:{{.DockerRootDir}}", "storage directory"
-	}
-	cmd := CommandSpec{Name: "docker", Args: []string{"info", "--format", field}}
-	err := engine.run(cmd, RunOptions{Context: engine.ctx, Stdout: output, Stderr: io.Discard, waitDelay: dockerProbeWaitDelayV1})
+	transport := engine.transport()
+	defer transport.CloseIdleConnections()
+	status, body, err := engine.get(transport, "/info")
 	if cause := engine.ctx.Err(); cause != nil {
 		return "", cause
 	}
 	if err != nil {
-		return "", fmt.Errorf("%w: query Docker daemon identity: %w", errAppEngineUnreachableV1, err)
+		return "", fmt.Errorf("query container engine identity: %w", err)
 	}
-	id, newline := strings.CutSuffix(output.content.String(), "\n")
-	if newline {
-		id = strings.TrimSuffix(id, "\r")
+	if status != http.StatusOK {
+		// A proxy such as Docker Desktop can answer while its engine is stopped.
+		var refusal struct{ Message string }
+		if json.Unmarshal(body, &refusal) != nil || refusal.Message == "" {
+			refusal.Message = "no reason given"
+		}
+		return "", fmt.Errorf("%w: identity query returned HTTP status %d: %s", errAppEngineUnreachableV1, status, trimmedCommandOutput(refusal.Message))
 	}
-	// With its daemon down, an older Docker CLI prints an empty field and succeeds.
-	if id == "" || id == "podman-storage:" {
-		return "", fmt.Errorf("%w: it did not return its %s", errAppEngineUnreachableV1, name)
+	var info struct{ ID, DockerRootDir string }
+	if !utf8.Valid(body) || json.Unmarshal(body, &info) != nil {
+		return "", errors.New("the container engine did not return usable information")
 	}
-	if output.Truncated() || len(id) > 1024 || !utf8.ValidString(id) ||
-		strings.TrimSpace(id) != id || strings.HasPrefix(id, "-") || id == "<no value>" ||
+	id := info.ID
+	if engine.storage {
+		if id = "podman-storage:" + info.DockerRootDir; !strings.HasPrefix(id, appStorageIDPrefixV1) {
+			return "", errors.New("Podman did not return its storage directory")
+		}
+	}
+	if id == "" || len(id) > 1024 || strings.TrimSpace(id) != id ||
 		strings.IndexFunc(id, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 		return "", errors.New("Docker did not return a usable daemon ID")
-	}
-	if engine.storage && !strings.HasPrefix(id, appStorageIDPrefixV1) {
-		return "", errors.New("Podman did not return its storage directory")
 	}
 	return id, nil
 }

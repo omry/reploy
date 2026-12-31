@@ -40,17 +40,44 @@ func appContainerLabelsV1(owner deploy.AppInvocationV1) map[string]string {
 	}
 }
 
-// Inspect the Engine API on the same local socket as docker info. The CLI
+// Inspect the Engine API on the same local socket as the identity check. The CLI
 // flattens missing containers and other failures into the same exit status.
 func (engine *appEngineV1) inspect(owners []deploy.AppInvocationV1) ([]appContainerObservationV1, error) {
-	transport := &http.Transport{
+	transport := engine.transport()
+	defer transport.CloseIdleConnections()
+	return engine.inspectBatch(owners, transport)
+}
+
+func (engine *appEngineV1) transport() *http.Transport {
+	return &http.Transport{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			return dialLocalDockerEndpointV1(engine.ctx, engine.endpoint)
 		},
 		DisableCompression: true,
 	}
-	defer transport.CloseIdleConnections()
-	return engine.inspectBatch(owners, transport)
+}
+
+// get returns the status and bounded body of one Engine API answer.
+func (engine *appEngineV1) get(client http.RoundTripper, path string) (int, []byte, error) {
+	req := &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Scheme: "http", Host: "docker", Path: path},
+		Header: make(http.Header),
+	}
+	res, err := client.RoundTrip(req.WithContext(engine.ctx))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %w", errAppEngineUnreachableV1, err)
+	}
+	defer res.Body.Close()
+	const maxAnswer = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxAnswer+1))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: incomplete answer: %w", errAppEngineUnreachableV1, err)
+	}
+	if len(body) > maxAnswer {
+		return 0, nil, errors.New("oversized Docker answer")
+	}
+	return res.StatusCode, body, nil
 }
 
 func (engine *appEngineV1) inspectBatch(owners []deploy.AppInvocationV1, client http.RoundTripper) ([]appContainerObservationV1, error) {
@@ -92,22 +119,11 @@ func (engine *appEngineV1) inspectOne(owner deploy.AppInvocationV1, client http.
 	if target == "." || target == ".." || strings.ContainsAny(target, `/\`) {
 		return empty, errAppOwnershipMismatchV1
 	}
-	req := &http.Request{
-		Method: http.MethodGet,
-		URL:    &url.URL{Scheme: "http", Host: "docker", Path: "/containers/" + target + "/json"},
-		Header: make(http.Header),
-	}
-	res, err := client.RoundTrip(req.WithContext(engine.ctx))
+	status, body, err := engine.get(client, "/containers/"+target+"/json")
 	if err != nil {
-		return empty, fmt.Errorf("%w: inspect app container: %w", errAppEngineUnreachableV1, err)
+		return empty, fmt.Errorf("inspect app container: %w", err)
 	}
-	defer res.Body.Close()
-	const maxInspect = 4 << 20
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxInspect+1))
-	if err != nil || len(body) > maxInspect {
-		return empty, errors.New("incomplete or oversized Docker inspection")
-	}
-	if res.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		var missing struct{ Message string }
 		want := "No such container: " + target
 		if engine.storage {
@@ -131,7 +147,7 @@ func (engine *appEngineV1) inspectOne(owner deploy.AppInvocationV1, client http.
 			FinishedAt string
 		}
 	}
-	if res.StatusCode != http.StatusOK || json.Unmarshal(body, &info) != nil {
+	if status != http.StatusOK || json.Unmarshal(body, &info) != nil {
 		return empty, errors.New("Docker could not verify app container state")
 	}
 	id, err := parseDockerContainerIDV1(info.ID)

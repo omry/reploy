@@ -8,8 +8,10 @@ engine itself. It uses no credentials and removes only what it created.
 import argparse
 import contextlib
 import json
+import multiprocessing.connection
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -21,6 +23,7 @@ import uuid
 
 HOLD = "trap 'exit 43' TERM; echo READY; while :; do sleep 1 & wait $!; done"
 WAIT = 60
+WINDOWS = os.name == "nt"
 
 
 def fail(message):
@@ -44,48 +47,138 @@ def expect(facts, what, **wanted):
 
 
 def docker(*arguments):
-    return subprocess.run(["docker", *arguments], check=True, capture_output=True, text=True, timeout=WAIT).stdout.split()
+    return subprocess.run(["docker", *arguments], check=True, capture_output=True, text=True, encoding="utf-8", timeout=WAIT).stdout.split()
+
+
+class Stream:
+    """One engine connection: a Unix socket, or a named pipe on Windows."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    @classmethod
+    def connect(cls, address):
+        if WINDOWS:
+            return cls(multiprocessing.connection.Client(address, "AF_PIPE"))
+        raw = socket.socket(socket.AF_UNIX)
+        raw.connect(address)
+        return cls(raw)
+
+    def receive(self):
+        """Return the next bytes, or None at the end."""
+        if not WINDOWS:
+            return self.raw.recv(65536) or None
+        try:
+            return self.raw.recv_bytes()  # an empty message is a half-close
+        except EOFError:
+            return None
+
+    def send(self, data):
+        self.raw.send_bytes(data) if WINDOWS else self.raw.sendall(data)
+
+    def finish(self):
+        self.raw.close() if WINDOWS else self.raw.shutdown(socket.SHUT_WR)
+
+    def drop(self):
+        with contextlib.suppress(OSError):
+            self.raw.close() if WINDOWS else self.raw.shutdown(socket.SHUT_RDWR)
 
 
 class Relay:
-    """A second socket for the engine that can stall, go away and come back."""
+    """A second address for the engine that can stall, go away and come back.
 
-    def __init__(self, engine, path):
-        self.engine, self.path, self.server, self.stalled = engine, path, None, False
+    It can also withhold `docker create`, so that a client is lost before the
+    engine sees the request.
+    """
+
+    def __init__(self, host, workspace):
+        if WINDOWS:
+            self.engine = host.removeprefix("npipe://").replace("/", "\\")
+            self.path = rf"\\.\pipe\{workspace.name}"
+            self.host = f"npipe:////./pipe/{workspace.name}"
+        else:
+            self.engine, self.path = host.removeprefix("unix://"), str(workspace / "engine.sock")
+            self.host = f"unix://{self.path}"
+        self.server, self.stalled, self.withhold, self.withheld = None, False, False, None
 
     def open(self):
-        self.held = []
-        self.server = socket.socket(socket.AF_UNIX)
-        self.server.bind(str(self.path))
-        self.server.listen(64)
-        threading.Thread(target=self.accept, args=(self.server,), daemon=True).start()
+        self.streams = []
+        if WINDOWS:
+            self.server = multiprocessing.connection.Listener(self.path, "AF_PIPE")
+        else:
+            self.server = socket.socket(socket.AF_UNIX)
+            self.server.bind(self.path)
+            self.server.listen(64)
+        self.accepting = threading.Thread(target=self.accept, args=(self.server,), daemon=True)
+        self.accepting.start()
 
     def accept(self, server):
         while True:
             try:
-                client, _ = server.accept()
+                raw = server.accept()
             except OSError:
                 return
-            if self.stalled:
-                self.held.append(client)  # connected, but never answered
-                continue
-            upstream = socket.socket(socket.AF_UNIX)
-            upstream.connect(self.engine)
-            for source, target in ((client, upstream), (upstream, client)):
-                threading.Thread(target=self.copy, args=(source, target), daemon=True).start()
+            if self.server is not server:
+                return  # closed; see close()
+            client = Stream(raw if WINDOWS else raw[0])
+            self.streams.append(client)
+            if not self.stalled:  # otherwise connected, but never answered
+                threading.Thread(target=self.serve, args=(client,), daemon=True).start()
 
-    @staticmethod
-    def copy(source, target):
-        with contextlib.suppress(OSError):
-            while data := source.recv(65536):
-                target.sendall(data)
-        with contextlib.suppress(OSError):
-            target.shutdown(socket.SHUT_WR)
+    def serve(self, client):
+        try:
+            upstream = Stream.connect(self.engine)
+        except OSError:
+            client.drop()
+            raise
+        self.streams.append(upstream)
+        threading.Thread(target=self.copy, args=(upstream, client), daemon=True).start()
+        self.copy(client, upstream, requests=True)
+
+    def copy(self, source, target, requests=False):
+        # Either side can end at any time, also in the middle of a call.
+        with contextlib.suppress(Exception):
+            while (data := source.receive()) is not None:
+                if requests and self.withhold and b"/containers/create" in data.partition(b"\r\n")[0]:
+                    size = int(re.search(rb"(?i)\r\ncontent-length: *(\d+)", data)[1])
+                    while len(data.partition(b"\r\n\r\n")[2]) < size:
+                        data += source.receive()
+                    self.withheld = data
+                    return
+                target.send(data)
+        with contextlib.suppress(Exception):
+            target.finish()
+
+    def create(self, request):
+        """Send a withheld request to the engine and return the container ID."""
+        upstream, answer = Stream.connect(self.engine), b""
+        timer = threading.Timer(WAIT, upstream.drop)
+        timer.start()
+        try:
+            upstream.send(request)
+            while not (created := re.search(rb'"Id":"([0-9a-f]{64})"', answer)):
+                data = upstream.receive()
+                if data is None:
+                    fail(f"the engine refused a late create: {answer}")
+                answer += data
+            return created[1].decode()
+        finally:
+            timer.cancel()
+            upstream.drop()
+
+    def drop(self):
+        for stream in self.streams:
+            stream.drop()
 
     def close(self):
-        # Removing the path is enough: the CLI connects anew for each request.
-        self.path.unlink()
-        self.server.close()
+        server, self.server = self.server, None
+        if WINDOWS:
+            Stream.connect(self.path).drop()  # wakes the waiting accept
+            self.accepting.join(timeout=WAIT)
+        else:
+            os.unlink(self.path)
+        server.close()
+        self.drop()
 
 
 class Deployment:
@@ -134,9 +227,9 @@ environment:
 docker: {{}}
 """)
 
-    def cli(self, *arguments, code=0, env=None):
+    def cli(self, *arguments, code=0):
         command = [self.reploy, *arguments, "--dir", str(self.stage)]
-        result = subprocess.run(command, env=env or self.env, capture_output=True, text=True, timeout=600)
+        result = subprocess.run(command, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=600)
         if result.returncode != code:
             fail(f"{shlex.join(arguments)} exited {result.returncode}, expected {code}:\n{result.stdout}\n{result.stderr}")
         return result
@@ -164,24 +257,24 @@ docker: {{}}
         self.attempt += 1
         receipt = self.root / f"attempt-{self.attempt}.runid"
         command = [self.reploy, "app", "--dir", str(self.stage), "--run-id-file", str(receipt), *options, "run", "--", script]
-        result = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(command, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=120)
         if result.returncode != code:
             fail(f"app exited {result.returncode}, expected {code}:\n{result.stdout}\n{result.stderr}")
         return receipt.read_text().strip()
 
     @contextlib.contextmanager
-    def client(self, script, *options, env=None, ready=True):
+    def client(self, script, *options, ready=True):
         """Start an app client and give its process and run ID."""
         self.attempt += 1
         receipt, log = self.root / f"attempt-{self.attempt}.runid", self.root / f"attempt-{self.attempt}.log"
         command = [self.reploy, "app", "--dir", str(self.stage), "--run-id-file", str(receipt), *options, "run", "--", script]
         with log.open("w") as stream:
-            process = subprocess.Popen(command, env=env or self.env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(command, env=self.env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
         try:
             def started():
                 if process.poll() is not None:
-                    fail(f"client ended early: {log.read_text()}")
-                return receipt.exists() and (not ready or "READY" in log.read_text())
+                    fail(f"client ended early: {log.read_text(encoding="utf-8", errors="replace")}")
+                return receipt.exists() and (not ready or "READY" in log.read_text(encoding="utf-8", errors="replace"))
             until(started, f"client start: {log}")
             yield process, receipt.read_text().strip()
         finally:
@@ -270,44 +363,40 @@ def queued_run(_, two):
         expect(two.runs("inspect", active), "active run", availability="active", process_state="running")
 
 
-def unconfirmed_create(one, _):
-    """Hold back `docker create`, lose the client, and create it later or never."""
-    tools, marker, real = one.root / "tools", one.root / "create.sh", shutil.which("docker")
-    tools.mkdir()
-    fake = tools / "docker"
-    fake.write_text(f"""#!/usr/bin/env python3
-import os, shlex, sys, time
-parent = os.getppid()
-if sys.argv[1] == "create":
-    kept = {{k: v for k, v in os.environ.items() if k.startswith("DOCKER_")}}
-    text = " ".join(f"{{k}}={{shlex.quote(v)}}" for k, v in kept.items()) + " " + shlex.join([{real!r}, *sys.argv[1:]])
-    with open({str(marker)!r} + ".tmp", "w") as out:
-        out.write(text)
-    os.rename({str(marker)!r} + ".tmp", {str(marker)!r})
-    while os.getppid() == parent:
-        time.sleep(.1)
-    sys.exit(1)
-os.execv({real!r}, ["docker", *sys.argv[1:]])
-""")
-    fake.chmod(0o755)
-    env = dict(one.env, PATH=f"{tools}{os.pathsep}{one.env['PATH']}")
+@contextlib.contextmanager
+def through(relay, deployment):
+    """Let a deployment reach the engine only through the relay."""
+    direct = deployment.env
+    deployment.env = dict(direct, DOCKER_HOST=relay.host, DOCKER_CONTEXT="")
+    try:
+        yield
+    finally:
+        deployment.env = direct
+
+
+def unconfirmed_create(one, relay):
+    """Withhold `docker create`, lose the client, and create it later or never."""
 
     def lose_during_create():
-        marker.unlink(missing_ok=True)
-        with one.client(HOLD, env=env, ready=False) as (process, run_id):
-            until(marker.exists, "the create request")
-            started = time.monotonic()
-            expect(one.runs("list", "--timeout", "1s", code=1), "busy deployment", error_codes=["request-timeout"])
-            if time.monotonic() - started > 5:
-                fail("the time limit was not kept")
-            process.kill()
-            process.wait(timeout=WAIT)
+        relay.withhold, relay.withheld = True, None
+        try:
+            with one.client(HOLD, ready=False) as (process, run_id):
+                until(lambda: relay.withheld, "the create request")
+                started = time.monotonic()
+                expect(one.runs("list", "--timeout", "1s", code=1), "busy deployment", error_codes=["request-timeout"])
+                if time.monotonic() - started > 5:
+                    fail("the time limit was not kept")
+                process.kill()
+                process.wait(timeout=WAIT)
+            relay.drop()  # `docker create` can outlive the client
+        finally:
+            relay.withhold = False
         stop = one.runs("stop", run_id, code=1)
         expect(stop, "stop without a container", action="none", complete=False, error_codes=["uncertain-create"])
-        return run_id, marker.read_text()
+        return run_id, relay.withheld
 
     late, create = lose_during_create()
-    subprocess.run(["sh", "-c", create], check=True, capture_output=True, timeout=WAIT)
+    relay.create(create)
     expect(one.runs("stop", late), "stop after a late create", action="stopped", complete=True)
     expect(one.runs("inspect", late), "late run", availability="settled", started="no")
     if containers(late, "--all"):
@@ -319,7 +408,7 @@ os.execv({real!r}, ["docker", *sys.argv[1:]])
         fail(f"removal did not name the unsettled run: {refused.stderr}")
     one.cli("runs", "abandon", gone, code=2)
     expect(one.runs("abandon", gone, "--acknowledge-unverified"), "abandon", action="abandoned", management_released=True, cleanup_verified=False)
-    appeared = subprocess.run(["sh", "-c", create], check=True, capture_output=True, text=True, timeout=WAIT).stdout.strip()
+    appeared = relay.create(create)
     try:
         one.app("echo READY")
         expect(one.runs("stop", gone), "stop of an abandoned run", action="none", complete=False)
@@ -331,10 +420,8 @@ os.execv({real!r}, ["docker", *sys.argv[1:]])
 
 
 def engine_away(two, relay):
-    direct = two.env
-    two.env = dict(direct, DOCKER_HOST=f"unix://{relay.path}", DOCKER_CONTEXT="")
+    lost = two.lose()
     try:
-        lost = two.lose()
         relay.stalled = True
         started = time.monotonic()
         stall = two.runs("inspect", lost, "--timeout", "3s")
@@ -351,10 +438,10 @@ def engine_away(two, relay):
         relay.open()
         expect(two.runs("stop", lost), "stop with the engine back", action="stopped", complete=True)
     finally:
+        # The lost run is recorded on this address, so cleanup needs it too.
         relay.stalled = False
-        if not relay.path.exists():
+        if relay.server is None:
             relay.open()
-        two.env = direct
 
 
 def history_settings(one, _):
@@ -393,17 +480,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reploy", required=True, type=Path, help="packaged CLI with embedded runtime")
     args = parser.parse_args()
-    if os.name != "posix":
-        parser.error("this harness kills clients with POSIX signals and uses a Unix socket")
     reploy = str(args.reploy.resolve(strict=True))
     host = os.environ.get("DOCKER_HOST") or docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")[0]
-    if not host.startswith("unix://"):
-        parser.error(f"a local Docker socket is required, not {host}")
+    if not host.startswith("npipe:////./pipe/" if WINDOWS else "unix://"):
+        parser.error(f"a local Docker engine is required, not {host}")
     # The engine must see this directory, so it follows TMPDIR. CI's engine sees
     # only its own scope. The default on macOS is below the /var link, which
     # Reploy refuses, so use the real path.
     workspace = Path(tempfile.mkdtemp(prefix="reploy-runs-")).resolve()
-    relay, deployments = Relay(host.removeprefix("unix://"), workspace / "engine.sock"), []
+    relay, deployments = Relay(host, workspace), []
 
     def deploy(name, **options):
         deployment = Deployment.__new__(Deployment)
@@ -418,10 +503,13 @@ def main():
 
     try:
         one, two = deploy("first"), deploy("second", concurrent="no")
-        for journey in (results_and_receipts, lost_client_and_stop, recovery_by_the_next_command, queued_run, unconfirmed_create, history_settings):
+        for journey in (results_and_receipts, lost_client_and_stop, recovery_by_the_next_command, queued_run):
             timed(journey, one, two)
         relay.open()
-        timed(engine_away, two, relay)
+        for journey, deployment in ((unconfirmed_create, one), (engine_away, two)):
+            with through(relay, deployment):
+                timed(journey, deployment, relay)
+        timed(history_settings, one, two)
         timed(removal, one, two)
     finally:
         remaining = []
