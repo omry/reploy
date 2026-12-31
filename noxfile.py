@@ -72,7 +72,7 @@ def _host_reploy_binary(bin_dir: Path) -> Path:
     return bin_dir / _current_target_label() / binary_name
 
 
-def _cli_smoke(session: nox.Session, *extra_args: str) -> None:
+def _cli_smoke(session: nox.Session, *extra_args: str, app_run_recovery: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="reploy-cli-smoke-build-") as temp_dir:
         bin_dir = Path(temp_dir) / "bin"
         session.run(
@@ -90,6 +90,14 @@ def _cli_smoke(session: nox.Session, *extra_args: str) -> None:
             *extra_args,
             external=True,
         )
+        if app_run_recovery:
+            session.run(
+                sys.executable,
+                "tools/e2e/app_run_recovery.py",
+                "--reploy",
+                str(_host_reploy_binary(bin_dir)),
+                external=True,
+            )
 
 
 def _install_release_build_dependencies(session: nox.Session) -> None:
@@ -147,7 +155,14 @@ def cli_smoke(session: nox.Session) -> None:
 
 @nox.session(name="cli-integration", python=False)
 def cli_integration(session: nox.Session) -> None:
-    _cli_smoke(session, "--runtime", "--persistent-install", *session.posargs)
+    # The recovery test needs a Unix Docker socket, so it cannot run on Windows.
+    _cli_smoke(
+        session,
+        "--runtime",
+        "--persistent-install",
+        *session.posargs,
+        app_run_recovery=os.name == "posix",
+    )
 
 
 @nox.session(name="docker-interrupts", python=False)

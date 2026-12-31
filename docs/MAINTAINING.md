@@ -60,7 +60,8 @@ This integration test is intentionally outside the default CI session. It runs
 before publishing and can be triggered manually from the Integration workflow.
 On Linux, it covers the real-Docker staging runtime and Docker-managed
 persistent-install path. On GitHub-hosted macOS runners, it covers the same
-runtime and persistent-install path through Colima. On Windows, when run
+runtime and persistent-install path through Colima. On both, it also runs the
+app run recovery test, `tools/e2e/app_run_recovery.py`. On Windows, when run
 through `tools/e2e/smoke_windows.ps1`, it covers the Docker-managed persistent
 install path with generated control scripts.
 
