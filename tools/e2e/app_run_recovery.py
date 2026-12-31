@@ -345,18 +345,24 @@ def history_settings(one, _):
     def current():
         return json.loads((one.stage / ".reploy" / "state.json").read_text())["current"]
 
+    # History times are whole seconds, and equal times are ordered by run ID. The
+    # last run is the newest only if it ends in a later second.
+    time.sleep(1)
     recent, before = one.app("echo READY"), current()
     one.write(1)
     one.cli("stage", str(one.blueprint), "--update")
-    if [run["run_id"] for run in one.runs("list", "--all")["runs"]] != [recent]:
-        fail("the new limit did not keep only the newest run")
+    listed = one.runs("list", "--all")["runs"]
+    if [run["run_id"] for run in listed] != [recent]:
+        fail(f"the new limit did not keep only the newest run, {recent}: {listed}")
     one.cli("build")
     after = current()
     if after["reference"] == before["reference"] or after["image_digest"] != before["image_digest"]:
         fail(f"the settings were not published on the same image: {before}, {after}")
+    time.sleep(1)
     newest = one.app("echo READY")
-    if [run["run_id"] for run in one.runs("list", "--all")["runs"]] != [newest]:
-        fail("the new limit was not applied to the next run")
+    listed = one.runs("list", "--all")["runs"]
+    if [run["run_id"] for run in listed] != [newest]:
+        fail(f"the new limit was not applied to the next run, {newest}: {listed}")
 
 
 def removal(one, two):

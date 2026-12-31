@@ -183,11 +183,13 @@ environment:
 each unit at most once, in that order, for example `30d` or `1d12h`. The total
 must be between one second and `3650d`.
 
-A lower limit deletes older records when you next stage or install. With `limit:
-0`, no result is kept after a run is settled. Reploy applies `max_age` only when
-a command changes the deployment, not on a timer. Changing only these settings
-does not rebuild an image that Reploy can otherwise reuse. A staged deployment
-still needs `reploy build` after the change, before it runs app commands again.
+A lower limit deletes older records when you next stage or install. Runs that
+end in the same second are ordered by run ID, so a very low limit can drop the
+later one. With `limit: 0`, no result is kept after a run is settled. Reploy
+applies `max_age` only when a command changes the deployment, not on a timer.
+Changing only these settings does not rebuild an image that Reploy can otherwise
+reuse. A staged deployment still needs `reploy build` after the change, before
+it runs app commands again.
 
 Records hold no arguments, environment values, output or credentials. Removing a
 deployment removes its history. Export what you need longer.
