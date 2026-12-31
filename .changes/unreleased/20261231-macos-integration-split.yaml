@@ -1,0 +1,2 @@
+kind: Changed
+body: Run the Intel macOS integration checks in two parallel jobs, and build one deployment fewer in the app run recovery test.
