@@ -42,9 +42,15 @@ jobs:
           - name: Linux arm64
             runner: ubuntu-24.04-arm
             persistent_install: true
-          - name: macOS amd64
+          # The Intel macOS runners are slow, so two of them share the checks.
+          - name: macOS amd64 Go
             runner: ${{ inputs.macos_runner || 'macos-15-intel' }}
             persistent_install: true
+            only: go
+          - name: macOS amd64 CLI
+            runner: ${{ inputs.macos_runner || 'macos-15-intel' }}
+            persistent_install: true
+            only: cli
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -162,6 +168,7 @@ jobs:
             ${{ runner.temp }}/portable-tool-evidence/.reploy/provider-store/validation/
 
       - name: Run private workload isolation integration tests
+        if: matrix.only != 'cli'
         env:
           REPLOY_DOCKER_INTEGRATION: "1"
         run: >-
@@ -169,6 +176,7 @@ jobs:
           -run '^(TestPrivateWorkloadEnvironmentDockerIntegrationMasksFilesAndInjectsValues|TestPrivateRuntimeMasksDockerIntegrationProtectTransientContainer|TestPrivateWorkloadEnvironmentRealDockerIsolation)$'
 
       - name: Run application sandbox integration tests
+        if: matrix.only != 'cli'
         env:
           REPLOY_DOCKER_INTEGRATION: "1"
         run: >-
@@ -214,7 +222,7 @@ jobs:
         run: nox -s cli-integration
 
       - name: Run CLI runtime and persistent install integration
-        if: ${{ matrix.persistent_install == true }}
+        if: ${{ matrix.persistent_install == true && matrix.only != 'go' }}
         env:
           NO_UPDATE_NOTIFIER: "1"
           TMPDIR: ${{ env.TMPDIR || format('{0}/', runner.temp) }}

@@ -89,14 +89,12 @@ class Relay:
 
 
 class Deployment:
-    def __init__(self, reploy, workspace, name, engine=None, concurrent="yes"):
+    def __init__(self, reploy, workspace, name, concurrent="yes"):
         self.root = workspace / name
         self.stage, self.blueprint, self.concurrent = self.root / "stage", self.root / "fixture.blueprint.yaml", concurrent
         self.reploy, self.name, self.attempt = reploy, f"{name}-{uuid.uuid4().hex[:8]}", 0
         self.root.mkdir()
         self.env = dict(os.environ, NO_COLOR="1")
-        if engine:
-            self.env.update(DOCKER_HOST=engine, DOCKER_CONTEXT="")
         self.write(100)
         self.cli("stage", str(self.blueprint))
         self.cli("build")
@@ -142,6 +140,21 @@ docker: {{}}
         if result.returncode != code:
             fail(f"{shlex.join(arguments)} exited {result.returncode}, expected {code}:\n{result.stdout}\n{result.stderr}")
         return result
+
+    def remove(self):
+        """Force removal. A slow engine can need more tries.
+
+        Each try gives a lost run two seconds to settle. Reploy refuses to
+        remove the deployment until that is confirmed.
+        """
+        for remaining in reversed(range(5)):
+            try:
+                return self.cli("stage", "--remove", "--force")
+            except AssertionError as error:
+                if not remaining or "is not settled" not in str(error):
+                    raise
+            print("retry removal: a lost run is not settled yet", flush=True)
+            time.sleep(2)
 
     def runs(self, *arguments, code=0):
         return json.loads(self.cli("runs", *arguments, "--format", "json", code=code).stdout)
@@ -317,28 +330,31 @@ os.execv({real!r}, ["docker", *sys.argv[1:]])
         docker("rm", "--force", appeared)
 
 
-def engine_away(three, relay):
+def engine_away(two, relay):
+    direct = two.env
+    two.env = dict(direct, DOCKER_HOST=f"unix://{relay.path}", DOCKER_CONTEXT="")
     try:
-        lost = three.lose()
+        lost = two.lose()
         relay.stalled = True
         started = time.monotonic()
-        stall = three.runs("inspect", lost, "--timeout", "3s")
+        stall = two.runs("inspect", lost, "--timeout", "3s")
         expect(stall, "engine that never answers", engine_reachable="no", process_state="unknown", container_state="unknown")
         if "engine-timeout" not in stall["reason_codes"] or time.monotonic() - started > 6:
             fail(f"the time limit was not kept: {stall['reason_codes']}, {time.monotonic() - started:.1f}s")
         relay.stalled = False
         relay.close()
-        expect(three.runs("inspect", lost), "engine away", engine_reachable="no", process_state="unknown", container_state="unknown")
-        stop = three.runs("stop", lost, "--timeout", "5s", code=1)
+        expect(two.runs("inspect", lost), "engine away", engine_reachable="no", process_state="unknown", container_state="unknown")
+        stop = two.runs("stop", lost, "--timeout", "5s", code=1)
         expect(stop, "stop without an engine", action="none", complete=False, error_codes=["engine-unreachable"])
         if len(containers(lost)) != 1:
             fail("the app did not keep running")
         relay.open()
-        expect(three.runs("stop", lost), "stop with the engine back", action="stopped", complete=True)
+        expect(two.runs("stop", lost), "stop with the engine back", action="stopped", complete=True)
     finally:
         relay.stalled = False
         if not relay.path.exists():
             relay.open()
+        two.env = direct
 
 
 def history_settings(one, _):
@@ -368,7 +384,7 @@ def history_settings(one, _):
 def removal(one, two):
     lost = [one.lose(), two.lose()]
     for deployment, run_id in zip((one, two), lost):
-        deployment.cli("stage", "--remove", "--force")
+        deployment.remove()
         if deployment.stage.exists() or containers(run_id, "--all"):
             fail("forced removal left something behind")
 
@@ -402,17 +418,18 @@ def main():
 
     try:
         one, two = deploy("first"), deploy("second", concurrent="no")
-        for journey in (results_and_receipts, lost_client_and_stop, recovery_by_the_next_command, queued_run, unconfirmed_create, history_settings, removal):
+        for journey in (results_and_receipts, lost_client_and_stop, recovery_by_the_next_command, queued_run, unconfirmed_create, history_settings):
             timed(journey, one, two)
         relay.open()
-        timed(engine_away, deploy("relay", engine=f"unix://{relay.path}"), relay)
+        timed(engine_away, two, relay)
+        timed(removal, one, two)
     finally:
         remaining = []
         for deployment in deployments:
             if not (deployment.stage / ".reploy" / "state.json").exists():
                 continue  # removed, or never staged
             try:
-                deployment.cli("stage", "--remove", "--force")
+                deployment.remove()
             except (AssertionError, subprocess.TimeoutExpired) as error:
                 remaining.append(f"{deployment.stage}: {error}")
         if remaining:
