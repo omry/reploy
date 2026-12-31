@@ -378,8 +378,9 @@ def main():
     if not host.startswith("unix://"):
         parser.error(f"a local Docker socket is required, not {host}")
     # The engine must see this directory, so it follows TMPDIR. CI's engine sees
-    # only its own scope.
-    workspace = Path(tempfile.mkdtemp(prefix="reploy-runs-"))
+    # only its own scope. The default on macOS is below the /var link, which
+    # Reploy refuses, so use the real path.
+    workspace = Path(tempfile.mkdtemp(prefix="reploy-runs-")).resolve()
     relay, deployments = Relay(host.removeprefix("unix://"), workspace / "engine.sock"), []
 
     def deploy(name, **options):

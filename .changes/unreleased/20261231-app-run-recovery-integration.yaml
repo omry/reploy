@@ -1,0 +1,2 @@
+kind: Changed
+body: Run the app run recovery test with Docker on Intel macOS and Linux in the integration checks before each release.
