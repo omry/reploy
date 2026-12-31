@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -441,14 +439,14 @@ func TestAppEngineV1InspectsVerifiedBatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	owner := appInspectionOwnerV1()
+	probes := 0
+	owner.Endpoint = serveAppEngineV1(t, func(w http.ResponseWriter, _ *http.Request) {
+		probes++
+		writeAppEngineInfoV1(w, owner.DaemonID)
+	})
 	discovery := owner
 	discovery.ContainerID = ""
-	probes := 0
-	engine, err := openAppEngineV1(ctx, owner.Endpoint, func(_ CommandSpec, opts RunOptions) error {
-		probes++
-		_, err := io.WriteString(opts.Stdout, owner.DaemonID+"\n")
-		return err
-	})
+	engine, err := openAppEngineV1(ctx, owner.Endpoint, noEngineCommandV1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,10 +551,8 @@ func TestAppEngineV1AcceptsMissingContainerTextOfItsEngine(t *testing.T) {
 		owner.DaemonID = test.id
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		engine, err := openRecordedAppEngineV1(ctx, owner.Endpoint, test.id, func(_ CommandSpec, options RunOptions) error {
-			_, err := io.WriteString(options.Stdout, test.id)
-			return err
-		})
+		owner.Endpoint = serveAppEngineV1(t, func(w http.ResponseWriter, _ *http.Request) { writeAppEngineInfoV1(w, test.id) })
+		engine, err := openRecordedAppEngineV1(ctx, owner.Endpoint, test.id, noEngineCommandV1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -589,22 +585,22 @@ func TestAppEngineV1InvalidatesUnconfirmedAbsence(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			probes := 0
-			engine, err := openRecordedAppEngineV1(ctx, owner.Endpoint, owner.DaemonID, func(_ CommandSpec, o RunOptions) error {
+			owner.Endpoint = serveAppEngineV1(t, func(w http.ResponseWriter, r *http.Request) {
 				probes++
-				if probes == 1 {
-					_, err := io.WriteString(o.Stdout, owner.DaemonID)
-					return err
+				switch {
+				case probes == 1:
+					writeAppEngineInfoV1(w, owner.DaemonID)
+				case mode == "changed":
+					writeAppEngineInfoV1(w, owner.DaemonID+"-other")
+				case mode == "empty":
+					writeAppEngineInfoV1(w, "")
+				case mode == "deadline":
+					<-r.Context().Done()
+				default:
+					http.Error(w, "engine unavailable", http.StatusServiceUnavailable)
 				}
-				switch mode {
-				case "changed":
-					_, _ = io.WriteString(o.Stdout, owner.DaemonID+"-other")
-				case "unavailable":
-					return errors.New("engine unavailable")
-				case "deadline":
-					return context.DeadlineExceeded
-				}
-				return nil
 			})
+			engine, err := openRecordedAppEngineV1(ctx, owner.Endpoint, owner.DaemonID, noEngineCommandV1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -628,10 +624,8 @@ func TestAppEngineV1RejectsMismatchedOwnersBeforeInspect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	owner := appInspectionOwnerV1()
-	engine, err := openAppEngineV1(ctx, owner.Endpoint, func(_ CommandSpec, o RunOptions) error {
-		_, err := io.WriteString(o.Stdout, owner.DaemonID)
-		return err
-	})
+	owner.Endpoint = serveAppEngineV1(t, func(w http.ResponseWriter, _ *http.Request) { writeAppEngineInfoV1(w, owner.DaemonID) })
+	engine, err := openAppEngineV1(ctx, owner.Endpoint, noEngineCommandV1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,15 +651,15 @@ func TestAppEngineV1RejectsMismatchedOwnersBeforeInspect(t *testing.T) {
 }
 
 func TestAppEngineV1DeadlineCoversInspection(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
 	owner := appInspectionOwnerV1()
 	calls := 0
-	engine, err := openAppEngineV1(ctx, owner.Endpoint, func(_ CommandSpec, o RunOptions) error {
+	owner.Endpoint = serveAppEngineV1(t, func(w http.ResponseWriter, _ *http.Request) {
 		calls++
-		_, err := io.WriteString(o.Stdout, owner.DaemonID)
-		return err
+		writeAppEngineInfoV1(w, owner.DaemonID)
 	})
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	engine, err := openAppEngineV1(ctx, owner.Endpoint, noEngineCommandV1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,18 +677,45 @@ func TestAppEngineV1DeadlineCoversInspection(t *testing.T) {
 	}
 }
 
+// serveAppEngineV1 answers Engine API requests on a real local endpoint.
+func serveAppEngineV1(t *testing.T, handler http.HandlerFunc) string {
+	t.Helper()
+	listener, endpoint := listenAppEngineV1(t)
+	server := &http.Server{Handler: handler}
+	go server.Serve(listener)
+	t.Cleanup(func() { _ = server.Close() })
+	return endpoint
+}
+
+// writeAppEngineInfoV1 answers an identity request. A recorded Podman identity
+// names the storage directory.
+func writeAppEngineInfoV1(w http.ResponseWriter, id string) {
+	info := map[string]string{"ID": id}
+	if storage, podman := strings.CutPrefix(id, "podman-storage:"); podman {
+		info = map[string]string{"ID": "not-stable", "DockerRootDir": storage}
+	}
+	_ = json.NewEncoder(w).Encode(info)
+}
+
+func noEngineCommandV1(spec CommandSpec, _ RunOptions) error {
+	return fmt.Errorf("unexpected Docker command %v", spec.Args)
+}
+
 // appDaemonV1 is a small Docker stand-in with a real local socket. before runs
-// ahead of each command and can fail it or change the containers. A podman
-// daemon has a storage directory as its id and a new engine ID per request.
+// ahead of each command or "GET /info" and can fail it or change the containers.
+// A podman daemon has a storage directory as its id and a new engine ID per request.
 type appDaemonV1 struct {
 	endpoint, id string
 	podman       bool
 	requests     int
-	version      http.HandlerFunc
-	mutex        sync.Mutex
-	containers   map[string]*appDaemonContainerV1
-	commands     []string
-	before       func(command string, options RunOptions) error
+	// One engine can hold runs that were recorded with each kind of identity.
+	storage    string
+	podmanText map[string]bool
+	version    http.HandlerFunc
+	mutex      sync.Mutex
+	containers map[string]*appDaemonContainerV1
+	commands   []string
+	before     func(command string, options RunOptions) error
 }
 
 type appDaemonContainerV1 struct {
@@ -705,23 +726,8 @@ type appDaemonContainerV1 struct {
 
 func newAppDaemonV1(t *testing.T) *appDaemonV1 {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("fixture uses a Unix domain socket")
-	}
-	dir, err := os.MkdirTemp("", "app-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "engine.sock")
-	listener, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	daemon := &appDaemonV1{endpoint: "unix://" + path, id: "daemon-one", containers: map[string]*appDaemonContainerV1{}}
-	server := &http.Server{Handler: http.HandlerFunc(daemon.serve)}
-	go server.Serve(listener)
-	t.Cleanup(func() { _ = server.Close() })
+	daemon := &appDaemonV1{id: "daemon-one", containers: map[string]*appDaemonContainerV1{}}
+	daemon.endpoint = serveAppEngineV1(t, daemon.serve)
 	return daemon
 }
 
@@ -730,8 +736,23 @@ func (daemon *appDaemonV1) serve(w http.ResponseWriter, r *http.Request) {
 		daemon.version(w, r)
 		return
 	}
+	if r.URL.Path == "/info" && daemon.before != nil {
+		if err := daemon.before("GET /info", RunOptions{Context: r.Context()}); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+	}
 	daemon.mutex.Lock()
 	defer daemon.mutex.Unlock()
+	if r.URL.Path == "/info" {
+		info := map[string]string{"ID": daemon.id, "DockerRootDir": daemon.storage}
+		if daemon.podman {
+			daemon.requests++
+			info["ID"], info["DockerRootDir"] = fmt.Sprintf("request-%d", daemon.requests), strings.TrimPrefix(daemon.id, "podman-storage:")
+		}
+		_ = json.NewEncoder(w).Encode(info)
+		return
+	}
 	target := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/json")
 	for id, container := range daemon.containers {
 		if target == id || target == container.name {
@@ -744,7 +765,7 @@ func (daemon *appDaemonV1) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	message := "No such container: " + target
-	if daemon.podman {
+	if daemon.podman || daemon.podmanText[target] {
 		message = fmt.Sprintf("no container with name or ID %q found: no such container", target)
 	}
 	w.WriteHeader(http.StatusNotFound)
@@ -761,15 +782,6 @@ func (daemon *appDaemonV1) run(spec CommandSpec, options RunOptions) error {
 	}
 	daemon.mutex.Lock()
 	defer daemon.mutex.Unlock()
-	if spec.Args[0] == "info" {
-		id := daemon.id
-		if daemon.podman && target == "{{.ID}}" {
-			daemon.requests++
-			id = fmt.Sprintf("request-%d", daemon.requests)
-		}
-		_, err := io.WriteString(options.Stdout, id+"\n")
-		return err
-	}
 	if spec.Args[0] == "create" {
 		return daemon.create(spec, options)
 	}
@@ -792,11 +804,8 @@ func (daemon *appDaemonV1) run(spec CommandSpec, options RunOptions) error {
 	return nil
 }
 
-// refuseControl answers identity requests and refuses to stop or remove.
-func (daemon *appDaemonV1) refuseControl(spec CommandSpec, options RunOptions) error {
-	if spec.Args[0] == "info" {
-		return daemon.run(spec, options)
-	}
+// refuseControl refuses to stop or remove.
+func (daemon *appDaemonV1) refuseControl(CommandSpec, RunOptions) error {
 	return errors.New("engine refused")
 }
 
@@ -870,7 +879,7 @@ func TestSettleAppContainerV1CommitsEachStepBeforeTheNext(t *testing.T) {
 	operation := commitAppOwnersV1(t, owner)
 	engine := openAppDaemonV1(t, daemon)
 	daemon.before = func(command string, options RunOptions) error {
-		if options.waitDelay != dockerProbeWaitDelayV1 {
+		if command != "GET /info" && options.waitDelay != dockerProbeWaitDelayV1 {
 			t.Errorf("%s can wait %s for its output", command, options.waitDelay)
 		}
 		live, retired := appRunFactsV1(t, operation)
@@ -945,7 +954,7 @@ func TestSettleAppContainerV1RetainsUnfinishedWork(t *testing.T) {
 			return nil
 		}},
 		{"daemon is lost", "engine-unreachable", deploy.AppRunCleanupPendingV1, func(daemon *appDaemonV1, command string) error {
-			if command == "info --format" && slices.Contains(daemon.commands, "container rm") {
+			if command == "GET /info" && slices.Contains(daemon.commands, "container rm") {
 				return errors.New("daemon is lost")
 			}
 			return nil
@@ -1005,7 +1014,11 @@ func (daemon *appDaemonV1) create(spec CommandSpec, options RunOptions) error {
 
 // dockerExitErrorV1 is the error of a real client process that exits with code.
 func dockerExitErrorV1(code int) error {
-	if err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run(); err != nil {
+	shell, option := "sh", "-c"
+	if runtime.GOOS == "windows" {
+		shell, option = "cmd", "/c"
+	}
+	if err := exec.Command(shell, option, fmt.Sprintf("exit %d", code)).Run(); err != nil {
 		return fmt.Errorf("docker failed: %w", err)
 	}
 	return nil
@@ -1102,7 +1115,7 @@ func (fixture *admittedAppFixtureV1) facts(t *testing.T) (live *deploy.AppInvoca
 func TestRunAdmittedAppContainerV1RecordsEachStepBeforeItsEffect(t *testing.T) {
 	fixture := newAdmittedAppFixtureV1(t)
 	fixture.daemon.before = func(command string, _ RunOptions) error {
-		if command == "info --format" {
+		if command == "GET /info" {
 			return nil
 		}
 		operation := fixture.operation
@@ -1237,18 +1250,20 @@ func TestRunAdmittedAppContainerV1SelectsTheVerifiedResult(t *testing.T) {
 func TestRunAdmittedAppContainerV1KeepsLostClientErrorAfterFailedCheck(t *testing.T) {
 	fixture := newAdmittedAppFixtureV1(t)
 	client, failed := dockerExitErrorV1(1), false
+	fixture.daemon.before = func(command string, _ RunOptions) error {
+		if command == "GET /info" && slices.Contains(fixture.daemon.commands, "start --attach") && !failed {
+			failed = true
+			return errors.New("daemon is restarting")
+		}
+		return nil
+	}
 	fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
-		started := slices.Contains(fixture.daemon.commands, "start --attach")
-		switch {
-		case spec.Args[0] == "start":
+		if spec.Args[0] == "start" {
 			_ = fixture.daemon.run(spec, options)
 			fixture.daemon.mutex.Lock()
 			defer fixture.daemon.mutex.Unlock()
 			fixture.daemon.containers[createdAppIDV1].state = "running"
 			return client
-		case started && spec.Args[0] == "info" && !failed:
-			failed = true
-			return errors.New("daemon is restarting")
 		}
 		return fixture.daemon.run(spec, options)
 	}
@@ -1408,16 +1423,16 @@ func TestRunAdmittedAppContainerV1KeepsRefusedRemovalAtDeadline(t *testing.T) {
 	fixture := newAdmittedAppFixtureV1(t)
 	fixture.backend.completionTimeout = 500 * time.Millisecond
 	refusal, refused := errors.New("removal refused: device busy"), false
-	fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+	fixture.daemon.before = func(command string, options RunOptions) error {
 		switch {
-		case strings.Join(spec.Args[:2], " ") == "container rm":
+		case command == "container rm":
 			refused = true
 			return refusal
-		case refused && spec.Args[0] == "info":
+		case refused && command == "GET /info":
 			<-options.Context.Done()
 			return options.Context.Err()
 		}
-		return fixture.daemon.run(spec, options)
+		return nil
 	}
 	retained, err := fixture.run(t.Context())
 	live, _ := fixture.facts(t)
@@ -1447,9 +1462,15 @@ func TestRunAdmittedAppContainerV1ChecksAgainUnderTheLock(t *testing.T) {
 				ctx, interrupt := context.WithCancel(t.Context())
 				defer interrupt()
 				started, failed := false, !failFirst
+				fixture.daemon.before = func(command string, _ RunOptions) error {
+					if command == "GET /info" && started && !failed {
+						failed = true
+						return errors.New("daemon is restarting")
+					}
+					return nil
+				}
 				fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
-					switch {
-					case spec.Args[0] == "start":
+					if spec.Args[0] == "start" {
 						started = true
 						container := fixture.daemon.containers[createdAppIDV1]
 						container.state, container.exit, container.finished = test.state, 0, "2026-01-02T03:04:05Z"
@@ -1457,9 +1478,6 @@ func TestRunAdmittedAppContainerV1ChecksAgainUnderTheLock(t *testing.T) {
 							interrupt()
 						}
 						return test.client
-					case started && spec.Args[0] == "info" && !failed:
-						failed = true
-						return errors.New("daemon is restarting")
 					}
 					return fixture.daemon.run(spec, options)
 				}
@@ -1489,6 +1507,10 @@ func TestCreateNotDispatchedV1IgnoresFailedFollowUp(t *testing.T) {
 }
 
 func TestRunAdmittedAppContainerV1SettlesFailedCreateWithoutStarting(t *testing.T) {
+	missingCommand := error(fs.ErrNotExist)
+	if runtime.GOOS == "windows" {
+		missingCommand = exec.ErrNotFound
+	}
 	createErr := errors.New("docker failed: exit status 125")
 	for _, test := range []struct {
 		name     string
@@ -1500,7 +1522,7 @@ func TestRunAdmittedAppContainerV1SettlesFailedCreateWithoutStarting(t *testing.
 		{"client never ran", func(_ *admittedAppFixtureV1, spec CommandSpec, options RunOptions) error {
 			spec.Name = filepath.Join(t.TempDir(), "missing-docker")
 			return runCommandRaw(spec, options)
-		}, fs.ErrNotExist, "canceled-before-create", false},
+		}, missingCommand, "canceled-before-create", false},
 		{"engine probe failed first", func(_ *admittedAppFixtureV1, spec CommandSpec, options RunOptions) error {
 			// The endpoint has no listener, so the request before create fails.
 			missing := "unix://" + filepath.Join(t.TempDir(), "none.sock")
@@ -1522,13 +1544,16 @@ func TestRunAdmittedAppContainerV1SettlesFailedCreateWithoutStarting(t *testing.
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture, checks := newAdmittedAppFixtureV1(t), 0
+			fixture.daemon.before = func(command string, _ RunOptions) error {
+				if command == "GET /info" {
+					checks++
+				}
+				return nil
+			}
 			fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
 				if spec.Args[0] == "create" {
 					checks = 0
 					return test.create(fixture, spec, options)
-				}
-				if spec.Args[0] == "info" {
-					checks++
 				}
 				return fixture.daemon.run(spec, options)
 			}

@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,7 +35,7 @@ func newRunObservationFixtureV1(t *testing.T) *runObservationFixtureV1 {
 	}
 	t.Cleanup(func() { _ = fixture.operation.Unlock() })
 	fixture.backend = runObservationBackendV1{
-		acquire: deploy.AcquireExistingOperationLock, run: fixture.daemon.run,
+		acquire: deploy.AcquireExistingOperationLock, run: noEngineCommandV1,
 		now: func() time.Time { return time.Date(2026, 1, 3, 0, 0, 0, 5, time.UTC) },
 	}
 	return fixture
@@ -66,6 +67,9 @@ func (fixture *runObservationFixtureV1) release(t *testing.T) {
 // deploymentFilesV1 captures every path, mode and content below dir.
 func deploymentFilesV1(t *testing.T, dir string) map[string]string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not let the test read a held lease file")
+	}
 	files := map[string]string{}
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -121,7 +125,7 @@ func TestListRunsV1ShowsQueueThenUnresolvedThenNewestHistory(t *testing.T) {
 	fixture.release(t)
 
 	before := deploymentFilesV1(t, fixture.dir)
-	fixture.backend.run = func(CommandSpec, RunOptions) error { t.Error("list contacted an engine"); return nil }
+	fixture.daemon.before = func(string, RunOptions) error { t.Error("list contacted an engine"); return nil }
 	type want struct{ id, status, scheduling, availability, assurance, container string }
 	rows := []want{
 		{"run-0000000000000005", "orphaned", "active", "unresolved", "legacy", "unknown"},
@@ -222,7 +226,7 @@ func TestListRunsV1ShowsLeftoverAndReservedRuns(t *testing.T) {
 		t.Fatalf("scheduled runs = %+v, %v", list.Runs, err)
 	}
 	// Nothing is left to ask the engine about a verified removal.
-	fixture.backend.run = func(CommandSpec, RunOptions) error { t.Error("inspection contacted an engine"); return nil }
+	fixture.daemon.before = func(string, RunOptions) error { t.Error("inspection contacted an engine"); return nil }
 	if got, err := inspectRunV1(t.Context(), fixture.dir, retiring.RunID, 0, fixture.backend); err != nil || got.EngineReachable != "not-probed" || !got.Managed {
 		t.Fatalf("retiring run = %+v, %v", got, err)
 	}
@@ -231,8 +235,8 @@ func TestListRunsV1ShowsLeftoverAndReservedRuns(t *testing.T) {
 func TestInspectRunV1KeepsTheEngineInsideTheRequest(t *testing.T) {
 	for _, test := range []struct {
 		budget time.Duration
-		calls  int
-	}{{dockerProbeWaitDelayV1 - 10*time.Millisecond, 0}, {10 * time.Second, 2}} {
+		stall  int // the identity check without an answer; 0 asks nothing
+	}{{dockerProbeWaitDelayV1 - 10*time.Millisecond, 0}, {time.Second, 1}, {time.Second, 2}} {
 		fixture := newRunObservationFixtureV1(t)
 		owner := fixture.daemon.owner(t, 1, deploy.AppRunPhaseStartingV1, deploy.AppRunStartedUnknownV1, "running")
 		fixture.queue.AppInvocations = []deploy.AppInvocationV1{owner}
@@ -240,20 +244,31 @@ func TestInspectRunV1KeepsTheEngineInsideTheRequest(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), test.budget)
 		defer cancel()
 		end, _ := ctx.Deadline()
-		calls, engine := 0, fixture.backend.run
-		fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
-			calls++
-			if deadline, bounded := options.Context.Deadline(); !bounded || end.Sub(deadline) < dockerProbeWaitDelayV1-20*time.Millisecond {
-				t.Errorf("engine deadline %v leaves no room before %v", deadline, end)
+		calls, left := 0, make(chan time.Duration, 1)
+		fixture.daemon.before = func(_ string, options RunOptions) error {
+			if calls++; calls != test.stall {
+				return nil
 			}
-			return engine(spec, options)
+			<-options.Context.Done()
+			left <- time.Until(end)
+			return options.Context.Err()
 		}
 		got, err := inspectRunV1(ctx, fixture.dir, owner.RunID, time.Minute, fixture.backend)
-		if err != nil || calls != test.calls {
-			t.Fatalf("budget %s: %d calls, %v", test.budget, calls, err)
+		if err != nil {
+			t.Fatalf("budget %s: %v", test.budget, err)
 		}
-		if calls == 0 && (got.EngineReachable != "not-probed" || got.ObservedAt != nil || !slices.Contains(got.ReasonCodes, "engine-timeout")) {
-			t.Fatalf("unasked engine = %+v", got)
+		if test.stall != 0 {
+			select {
+			case rest := <-left:
+				if rest <= 0 {
+					t.Errorf("the stalled engine was given up %s after the request ended", -rest)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("identity check %d was not reached or not given up", test.stall)
+			}
+		}
+		if !slices.Contains(got.ReasonCodes, "engine-timeout") || test.stall == 0 && (got.EngineReachable != "not-probed" || got.ObservedAt != nil) {
+			t.Fatalf("engine without an answer = %+v", got)
 		}
 	}
 }
@@ -297,19 +312,8 @@ func TestInspectRunV1ReportsWhatTheEngineShows(t *testing.T) {
 			fixture.daemon.before = func(string, RunOptions) error { return errors.New("no daemon") }
 		}, []string{"exited", "unknown", "yes", "5", "no"}, []string{"engine-unreachable"}},
 		{"unusable engine answer", "restarting", nil, []string{"unknown", "unknown", "unknown", "null", "yes"}, nil},
-		{"stopped engine with an older client", "running", func(fixture *runObservationFixtureV1, _ *deploy.AppInvocationV1) {
-			fixture.backend.run = func(_ CommandSpec, options RunOptions) error {
-				_, err := io.WriteString(options.Stdout, "\n")
-				return err
-			}
-		}, []string{"unknown", "unknown", "unknown", "null", "no"}, []string{"engine-unreachable"}},
-		{"stopped podman with an older client", "running", func(fixture *runObservationFixtureV1, owner *deploy.AppInvocationV1) {
-			owner.DaemonID = "podman-storage:/var/lib/containers/storage"
-			fixture.backend.run = func(_ CommandSpec, options RunOptions) error {
-				_, err := io.WriteString(options.Stdout, "podman-storage:\n")
-				return err
-			}
-		}, []string{"unknown", "unknown", "unknown", "null", "no"}, []string{"engine-unreachable"}},
+		{"engine without an ID", "running", func(fixture *runObservationFixtureV1, _ *deploy.AppInvocationV1) { fixture.daemon.id = "" },
+			[]string{"unknown", "unknown", "unknown", "null", "yes"}, nil},
 		{"uncertain create", "", func(_ *runObservationFixtureV1, owner *deploy.AppInvocationV1) {
 			owner.Phase, owner.Started, owner.ContainerID = deploy.AppRunPhaseCreatingV1, deploy.AppRunStartedNoV1, ""
 		}, []string{"unknown", "unknown", "no", "null", "yes"}, []string{"uncertain-create"}},
@@ -335,8 +339,10 @@ func TestInspectRunV1ReportsWhatTheEngineShows(t *testing.T) {
 			holdLiveRunLeaseV1(t, fixture.operation, owner.RunID)
 			fixture.release(t)
 			before := deploymentFilesV1(t, fixture.dir)
-			engine := fixture.backend.run
-			fixture.backend.run = func(spec CommandSpec, options RunOptions) error {
+			var asked atomic.Int32
+			engine := fixture.daemon.before
+			fixture.daemon.before = func(command string, options RunOptions) error {
+				asked.Add(1)
 				// The engine is asked only after the deployment is unlocked.
 				operation, err := deploy.AcquireOperationLock(options.Context, fixture.dir)
 				if err != nil {
@@ -344,7 +350,10 @@ func TestInspectRunV1ReportsWhatTheEngineShows(t *testing.T) {
 				} else {
 					_ = operation.Unlock()
 				}
-				return engine(spec, options)
+				if engine == nil {
+					return nil
+				}
+				return engine(command, options)
 			}
 			timeout := 20 * time.Second
 			if test.name == "stalled engine" {
@@ -353,6 +362,9 @@ func TestInspectRunV1ReportsWhatTheEngineShows(t *testing.T) {
 			got, err := inspectRunV1(t.Context(), fixture.dir, owner.RunID, timeout, fixture.backend)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if asked.Load() == 0 {
+				t.Error("the engine was not asked")
 			}
 			exit, _ := json.Marshal(got.ExitCode)
 			if facts := []string{got.ProcessState, got.ContainerState, got.Started, string(exit), got.EngineReachable}; !slices.Equal(facts, test.want) {
@@ -384,7 +396,7 @@ func TestInspectRunV1ReadsRecordedRunsWithoutAnEngine(t *testing.T) {
 	waiting.BootSession = "00000000-0000-0000-0000-000000000001"
 	fixture.queue.AppInvocations = []deploy.AppInvocationV1{waiting}
 	fixture.release(t)
-	fixture.backend.run = func(CommandSpec, RunOptions) error { t.Error("inspection contacted an engine"); return nil }
+	fixture.daemon.before = func(string, RunOptions) error { t.Error("inspection contacted an engine"); return nil }
 
 	for id, want := range map[string]string{
 		settled.RunID: `{"schema":"run-inspect-v1","found":true,"run_id":"run-0000000000000001","availability":"settled","kind":"app","assurance":null,` +

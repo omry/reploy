@@ -1,0 +1,2 @@
+kind: Fixed
+body: Finish the cleanup of a lost app run with Docker Desktop on Windows. Reploy now asks the engine for its ID directly instead of running `docker info`, which starts every Docker CLI plugin and used up the time for cleanup. App commands also start faster there.
