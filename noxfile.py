@@ -155,13 +155,12 @@ def cli_smoke(session: nox.Session) -> None:
 
 @nox.session(name="cli-integration", python=False)
 def cli_integration(session: nox.Session) -> None:
-    # The recovery test needs a Unix Docker socket, so it cannot run on Windows.
     _cli_smoke(
         session,
         "--runtime",
         "--persistent-install",
         *session.posargs,
-        app_run_recovery=os.name == "posix",
+        app_run_recovery=True,
     )
 
 

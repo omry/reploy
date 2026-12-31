@@ -160,16 +160,17 @@ func TestStopRunV1KeepsTheEngineInsideTheRequest(t *testing.T) {
 		}
 	}
 	// The Docker timeout bounds the first engine answer, not the whole request.
-	stalled := func(_ CommandSpec, options RunOptions) error { <-options.Context.Done(); return options.Context.Err() }
+	fixture.daemon.before = func(_ string, options RunOptions) error { <-options.Context.Done(); return options.Context.Err() }
 	started := time.Now()
-	result, err := stopRunForTestV1(t, fixture.dir, owner.RunID, 50*time.Millisecond, stalled)
+	result, err := stopRunForTestV1(t, fixture.dir, owner.RunID, 50*time.Millisecond, noEngineCommandV1)
 	if err == nil || time.Since(started) > 10*time.Second || !slices.Equal(result.ErrorCodes, []string{"engine-timeout"}) || result.Result.EngineReachable != "no" {
 		t.Fatalf("stalled engine = %+v, %v after %s", result, err, time.Since(started))
 	}
+	fixture.daemon.before = func(string, RunOptions) error { t.Error("engine was used"); return nil }
 	short, stop := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer stop()
 	result, err = stopRunV1(short, fixture.dir, owner.RunID, 0, nil, runControlBackendV1{
-		acquire: deploy.AcquireOperationLock, now: time.Now, run: func(CommandSpec, RunOptions) error { t.Error("engine was used"); return nil },
+		acquire: deploy.AcquireOperationLock, now: time.Now, run: noEngineCommandV1,
 	})
 	if err == nil || result.Result.EngineReachable != "not-probed" || result.Result.ObservedAt != nil {
 		t.Fatalf("no time left = %+v, %v", result.Result, err)
@@ -530,7 +531,8 @@ func TestStopRunV1FinishesACommittedAbandonmentWithoutCompletion(t *testing.T) {
 	owner.ContainerID, owner.ControlIntent = "", deploy.AppRunIntentAbandonV1
 	fixture.queue.AppInvocations = []deploy.AppInvocationV1{owner}
 	fixture.release(t)
-	result, err := stopRunForTestV1(t, fixture.dir, owner.RunID, 0, func(CommandSpec, RunOptions) error { t.Error("engine was used"); return nil })
+	fixture.daemon.before = func(string, RunOptions) error { t.Error("engine was used"); return nil }
+	result, err := stopRunForTestV1(t, fixture.dir, owner.RunID, 0, noEngineCommandV1)
 	if err != nil || result.Complete || result.Action != "none" || result.Result.Availability != "abandoned" || result.Result.Managed {
 		t.Fatalf("stop = %+v, %v", result, err)
 	}

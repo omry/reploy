@@ -871,8 +871,8 @@ func TestRecoverLiveRunQueueV1SettlesLostAppRuns(t *testing.T) {
 	}
 }
 
-// Runs recorded with each kind of engine ID can share an endpoint. This engine
-// answers as the kind it was asked for, so a wrong check retains a run.
+// Runs recorded with each kind of engine ID can share an endpoint. A check of
+// the wrong kind retains a run.
 func TestRecoverLiveRunQueueV1ChecksTheRecordedKindOfEngineID(t *testing.T) {
 	daemon := newAppDaemonV1(t)
 	const storage = "podman-storage:/var/lib/containers/storage"
@@ -880,17 +880,8 @@ func TestRecoverLiveRunQueueV1ChecksTheRecordedKindOfEngineID(t *testing.T) {
 	docker, podman := daemon.owner(t, 1, running, yes, "running"), daemon.owner(t, 2, running, yes, "running")
 	podman.DaemonID = storage
 	operation := commitAppOwnersV1(t, docker, podman)
-	run := func(spec CommandSpec, options RunOptions) error {
-		if spec.Args[0] == "info" {
-			daemon.mutex.Lock()
-			if daemon.id, daemon.podman = docker.DaemonID, false; spec.Args[2] != "{{.ID}}" {
-				daemon.id, daemon.podman = storage, true
-			}
-			daemon.mutex.Unlock()
-		}
-		return daemon.run(spec, options)
-	}
-	if _, err := recoverLiveRunQueueWithinV1(t.Context(), operation, io.Discard, run, 20*time.Second, nil); err != nil {
+	daemon.storage, daemon.podmanText = strings.TrimPrefix(storage, "podman-storage:"), map[string]bool{podman.ContainerID: true}
+	if _, err := recoverLiveRunQueueWithinV1(t.Context(), operation, io.Discard, daemon.run, 20*time.Second, nil); err != nil {
 		t.Fatal(err)
 	}
 	if live, retired := appRunFactsV1(t, operation); len(live) != 0 || len(retired) != 2 || len(daemon.containers) != 0 {
@@ -1096,7 +1087,7 @@ func TestRecoverLiveRunQueueV1ReportsNewFailureAfterEarlierDeferral(t *testing.T
 		return nil
 	}
 	for _, step := range []struct{ failure, want string }{
-		{"info --format", "unreachable"},
+		{"GET /info", "unreachable"},
 		{"container stop", "still running after stop"},
 	} {
 		failure = step.failure
@@ -1154,8 +1145,10 @@ func TestRecoverLiveRunQueueV1FitsOutputWaitInSharedBudget(t *testing.T) {
 			latest = end
 		}
 	}
-	daemon.before = func(_ string, options RunOptions) error {
-		record(options)
+	daemon.before = func(command string, options RunOptions) error {
+		if command != "GET /info" { // the engine cannot see the client's deadline
+			record(options)
+		}
 		return nil
 	}
 	run := func(spec CommandSpec, options RunOptions) error {

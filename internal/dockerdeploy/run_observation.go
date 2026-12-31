@@ -170,7 +170,7 @@ func inspectRunV1(ctx context.Context, deploymentDir string, runID string, docke
 	}
 	limit := effectiveDockerPreflightTimeout(dockerTimeout)
 	if deadline, bounded := ctx.Deadline(); bounded {
-		// Keep the output wait of the last Docker command inside the request.
+		// Leave time to report the result inside the request.
 		limit = min(limit, time.Until(deadline)-dockerProbeWaitDelayV1)
 	}
 	if limit <= 0 {
