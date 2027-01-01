@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "hello.py",
+      "sha256": "d64e57120f7522194e187a2660a062d433969402cdc18406a3f3995125e4fca1",
+      "executable": false
+    }
+  ]
+}

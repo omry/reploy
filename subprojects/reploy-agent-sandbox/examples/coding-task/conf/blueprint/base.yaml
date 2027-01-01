@@ -1,0 +1,14 @@
+# An ordinary Reploy blueprint. Your own blueprint can take its place.
+blueprint:
+  schema: 1
+  version: 0.1.0
+  compatibility:
+    platforms: [linux/amd64]
+environment:
+  id: coding-task
+  base:
+    image: python:3.13-slim
+  runtime:
+    network:
+      public: deny
+      local: deny

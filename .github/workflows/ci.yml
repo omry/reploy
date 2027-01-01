@@ -216,10 +216,18 @@ jobs:
         if: always()
         run: docker --host unix:///var/run/docker.sock rm --force --volumes reploy-image-store-smoke
 
-  blueprint-schema:
-    name: Blueprint schema checks
+  subprojects:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - session: blueprint-schema
+            name: Blueprint schema checks
+          - session: agent-sandbox
+            name: Agent sandbox checks
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -238,8 +246,8 @@ jobs:
       - name: Install maintainer tooling
         run: python -m pip install nox
 
-      - name: Compare the Python schema with Reploy
-        run: nox -s blueprint-schema
+      - name: Run the checks with this Reploy
+        run: nox -s ${{ matrix.session }}
 
   target-smoke:
     name: ${{ matrix.job_name }} (${{ matrix.target }})
