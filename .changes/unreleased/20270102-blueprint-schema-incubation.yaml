@@ -1,0 +1,2 @@
+kind: Added
+body: Incubate typed Python classes for the blueprint format in `subprojects/reploy-blueprint-schema`. They are not published yet. CI compares them with `reploy validate`, so a change of the blueprint format also updates them.
