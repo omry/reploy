@@ -1,0 +1,2 @@
+kind: Added
+body: Incubate the agent sandbox in `subprojects/reploy-agent-sandbox`. Its first command, `generate`, checks a configuration and writes a Reploy blueprint for a coding agent. It cannot run an agent yet and is not published. CI runs its tests with the current `reploy`.

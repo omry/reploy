@@ -1,0 +1,2 @@
+Fix greet() so that it returns "hello".
+Use the code-check skill. Write what you changed to report.md.

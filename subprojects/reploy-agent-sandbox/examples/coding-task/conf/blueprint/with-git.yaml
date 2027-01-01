@@ -1,0 +1,7 @@
+# The base with one more package.
+defaults:
+  - base
+  - _self_
+environment:
+  packages:
+    os: [git]
