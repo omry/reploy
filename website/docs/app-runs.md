@@ -199,7 +199,8 @@ deployment removes its history. Export what you need longer.
 App commands need a local engine with a stable ID, or local Podman on Linux. The
 [support matrix](support-matrix.md) lists the supported platforms. Recovery
 after a lost client is tested with Docker on Linux and macOS, and with Docker
-Desktop on Windows (amd64).
+Desktop on Windows (amd64). On Windows (arm64) it is tested with a Docker engine
+in an emulated Linux machine, not with Docker Desktop.
 
 The `assurance` field marks runs that Reploy cannot verify in this way:
 `legacy-unverified` for app runs that an older version recorded, `legacy` for
