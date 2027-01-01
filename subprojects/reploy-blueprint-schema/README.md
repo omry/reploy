@@ -37,6 +37,9 @@ checks values, combinations, platforms and expressions.
   changed value. For example `yes` becomes `true`, `version: 1.10` becomes `1.1`,
   and `010` in `argv` becomes `8`. Write `"yes"`, `"1.10"` and `"010"`. This matters
   most when you load a blueprint that was written by hand.
+- **OmegaConf writes some text without quotes that Reploy reads as a number or a
+  date**, such as `"0o17"` and `"2020-1-1"`. This matters only where a blueprint
+  accepts any value, as in `vars`.
 - **Some values can look right here and fail in Reploy.** OmegaConf changes `"5"`
   to a number in the checked copy. Your own data keeps the text, and Reploy rejects
   it where it needs a number.

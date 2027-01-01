@@ -181,15 +181,24 @@ def python_package_tests(session: nox.Session) -> None:
     _python_package_tests(session)
 
 
-@nox.session(name="blueprint-schema", python="3.14")
-def blueprint_schema(session: nox.Session) -> None:
-    project = Path("subprojects/reploy-blueprint-schema")
-    session.install("--require-hashes", "--requirement", str(project / "requirements-test.txt"))
-    session.install("--no-deps", str(project))
-    with tempfile.TemporaryDirectory(prefix="reploy-blueprint-schema-") as temp_dir:
+def _test_subproject(session: nox.Session, name: str, *siblings: str) -> None:
+    root = Path("subprojects")
+    session.install("--require-hashes", "--requirement", str(root / name / "requirements-test.txt"))
+    session.install("--no-deps", *(str(root / project) for project in (*siblings, name)))
+    with tempfile.TemporaryDirectory(prefix="reploy-subproject-") as temp_dir:
         session.run(sys.executable, "tools/build_reploy", "--outdir", temp_dir, external=True)
         binary = str(_host_reploy_binary(Path(temp_dir)))
-        session.run("python", "-m", "pytest", str(project), *session.posargs, env={"REPLOY_BINARY": binary})
+        session.run("python", "-m", "pytest", str(root / name), *session.posargs, env={"REPLOY_BINARY": binary})
+
+
+@nox.session(name="blueprint-schema", python="3.14")
+def blueprint_schema(session: nox.Session) -> None:
+    _test_subproject(session, "reploy-blueprint-schema")
+
+
+@nox.session(name="agent-sandbox", python="3.14")
+def agent_sandbox(session: nox.Session) -> None:
+    _test_subproject(session, "reploy-agent-sandbox", "reploy-blueprint-schema")
 
 
 @nox.session(name="docs-build", python=False)

@@ -1,0 +1,3 @@
+task_file: ../tasks/review.txt
+limits:
+  wall_seconds: 300

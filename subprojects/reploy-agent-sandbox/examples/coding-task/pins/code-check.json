@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "dd098b3678c7999b1f81f042bfe1eac76df5a97ba1233646e8b53f205eecf2a3",
+      "executable": false
+    },
+    {
+      "path": "check.py",
+      "sha256": "2ab21621bb0263b02b3a408e4d9ea6189e4249ed3266a5d5cabf84a75c0a3035",
+      "executable": false
+    }
+  ]
+}

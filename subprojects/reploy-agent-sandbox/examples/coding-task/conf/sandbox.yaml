@@ -1,0 +1,34 @@
+# What stays the same for every task. Paths are relative to this directory.
+defaults:
+  - blueprint@environment.blueprint: with-git
+  - agent: codex
+  - task: fix
+  - _self_
+schema_version: 1
+vars:
+  project: ../project
+  project_manifest: ../pins/project.json
+inputs:
+  project:
+    target: /workspace
+    access: fresh-writable-copy
+skills:
+  - source: ../skills/code-check
+    manifest: ../pins/code-check.json
+outputs:
+  files: [report.md]
+  workspace_patch: true
+# A task can use only files below task_root, and can set only these fields.
+task_root: ..
+task_fields: [task_file, inputs, model, limits]
+task_defaults:
+  backend: native
+  model:
+    name: example-model
+  limits:
+    wall_seconds: 600
+    captured_output_bytes: 1048576
+  inputs:
+    project:
+      source: ${vars.project}
+      manifest: ${vars.project_manifest}
