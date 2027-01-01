@@ -1,0 +1,2 @@
+kind: Changed
+body: Test the recovery of lost app runs on Windows ARM64 before each release, with a real Docker engine in an emulated Linux machine. Docker Desktop on Windows ARM64 is not tested.
