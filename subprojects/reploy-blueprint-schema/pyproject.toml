@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reploy-blueprint-schema"
+version = "0.1.0.dev0"
+description = "Typed Python classes for the Reploy blueprint format"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+reploy_blueprint_schema = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
