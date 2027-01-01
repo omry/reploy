@@ -66,9 +66,17 @@ macOS Go tests in a separate parallel job. On Windows, when run
 through `tools/e2e/smoke_windows.ps1`, it covers the Docker-managed persistent
 install path with generated control scripts.
 
-The session also runs the recovery test on Windows, but no workflow has Docker
-there. After a change to app runs, run the test by hand with Docker Desktop
-started:
+On Windows ARM64, the workflow runs only the recovery test. GitHub's runners
+there have no nested virtualization, so WSL 2 and Docker Desktop cannot start.
+`tools/ci/windows_arm_docker.py` emulates a small Linux machine with a real
+Docker engine and runs the test against it. It changes the runner, so it refuses
+to run anywhere else. Its Linux image and Docker clients are pinned: update the
+URLs and SHA256 values together. QEMU and the Docker engine are the current
+MSYS2 and Alpine packages.
+
+No workflow runs Docker on Windows AMD64, and none runs Docker Desktop on
+Windows. After a change to app runs, run the test by hand with Docker Desktop
+started. `nox -s cli-integration` on Windows AMD64 includes it:
 
 ```powershell
 python tools\e2e\app_run_recovery.py --reploy dist\windows-amd64\reploy.exe
