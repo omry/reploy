@@ -3,6 +3,7 @@ package dockerdeploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -296,6 +297,37 @@ func TestPrepareLockedProviderBuildV1RebuildsExactCurrentAfterProviderStoreClean
 	}
 	if !reflect.DeepEqual(order, []string{"recover", "load", "current", "cache-miss", "select", "realize"}) {
 		t.Fatalf("order = %#v", order)
+	}
+}
+
+func TestPrepareLockedProviderBuildV1RebuildsWhenImageDestinationEvidenceIsStale(t *testing.T) {
+	for _, stale := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stale=%v", stale), func(t *testing.T) {
+			input, loaded, current, selected, prepared := providerBuildPreparationFixture(t)
+			order := []string{}
+			backend := providerBuildPreparationTestBackend(t, loaded, current, selected, prepared, &order)
+			backend.matches = func(CurrentBuild, CurrentBuildReuseInput) (bool, error) {
+				t.Fatal("unusable current lock evaluated exact reuse")
+				return false, nil
+			}
+			cause := errors.New("damaged current lock")
+			if stale {
+				cause = deploy.ErrImageDestinationEvidenceStaleV1
+			}
+			backend.validateCurrent = func(context.Context, *deploy.OperationLock, providerstore.Store, string, string) (CurrentBuild, bool, error) {
+				return CurrentBuild{}, false, fmt.Errorf("current build: %w", cause)
+			}
+			result, err := prepareLockedProviderBuildV1(context.Background(), input, backend)
+			if !stale {
+				if !errors.Is(err, cause) {
+					t.Fatalf("damaged lock did not stop preparation: %v", err)
+				}
+				return
+			}
+			if err != nil || result.Reused || result.Current != nil || result.ReusableLock != nil || result.PreparedBase == nil {
+				t.Fatalf("stale evidence did not start a fresh build: %#v, %v", result, err)
+			}
+		})
 	}
 }
 
