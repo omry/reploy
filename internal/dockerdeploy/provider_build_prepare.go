@@ -288,6 +288,9 @@ func prepareLockedProviderBuildV1(
 			// using unbound selected bytes as old policy or cache authority.
 			writeProviderBuildProgress(input.Progress, "cannot reuse current build: desired blueprint changed; fresh identity evidence required")
 			currentFound = false
+		} else if errors.Is(err, deploy.ErrImageDestinationEvidenceStaleV1) {
+			writeProviderBuildProgress(input.Progress, "cannot reuse current build: image destination evidence is missing or stale; fresh evidence required")
+			currentFound = false
 		} else if err != nil {
 			return LockedProviderBuildPreparationV1{}, fmt.Errorf("prepare locked provider build current generation: %w", err)
 		}
