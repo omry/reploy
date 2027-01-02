@@ -22,7 +22,7 @@ func (ops IdentityMappingOperationsV1) ObserveEffects(ctx context.Context, expec
 	}
 	state := status.State
 	m := state.IdentityMapping
-	if state.Current == nil || m == nil || m.PendingOperation == nil || m.PendingOperation.Phase != "effects-pending" {
+	if state.Current == nil || m == nil || m.Revoked || m.PendingOperation == nil || m.PendingOperation.Phase != "effects-pending" {
 		return StateV1{}, fmt.Errorf("mapped create requires its recorded effects-pending operation")
 	}
 	canonical, err := identitymapping.ValidateGeometry(active)
@@ -30,11 +30,19 @@ func (ops IdentityMappingOperationsV1) ObserveEffects(ctx context.Context, expec
 	if m.PendingOperation.Kind == "native-execute" && m.PendingOperation.Native != nil {
 		wanted = m.PendingOperation.Native.Active.numeric()
 	}
+	if m.PendingOperation.Storage != nil {
+		wanted = m.PendingOperation.Storage.Active.numeric()
+	}
 	if err != nil || !reflect.DeepEqual(canonical, wanted) {
 		return StateV1{}, fmt.Errorf("mapped create active geometry differs from its pending candidate: %v", err)
 	}
 	if err := ops.checkPending(ctx, state, operationID); err != nil {
 		return StateV1{}, err
+	}
+	if m.PendingOperation.Storage != nil {
+		if err := ops.observeManagedStorage(ctx, state); err != nil {
+			return StateV1{}, err
+		}
 	}
 	if err := ops.Operation.RequireHeld(); err != nil {
 		return StateV1{}, err
